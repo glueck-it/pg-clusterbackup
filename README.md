@@ -197,6 +197,6 @@ plus data analysis work that isn't limited to PostgreSQL.
 - I also run seminars (German) on [PostgreSQL administration](https://dozent.net/seminare/postgresql/postgresql-administration),
   [performance tuning](https://dozent.net/seminare/postgresql/postgresql-performance-tuning),
   [PL/pgSQL](https://dozent.net/seminare/postgresql/plpgsql-programmierung), SQL Server (T-SQL/SSRS/SSAS),
-  [PHP](https://dozent.net/seminare/programmieren/php), JS, and other web technologies.
+  [PHP](https://dozent.net/seminare/programmieren/php/), JS, and other web technologies.
 - I'm also building [Inside Filings](https://inside-filings.com/news) — tracking notable insider,
   congressional/White House, and 13F fund moves extracted from SEC filings.
