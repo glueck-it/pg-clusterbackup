@@ -168,6 +168,7 @@ pg_restore -h <socketdir> -p <port> -d <database> <backupdir>/<date>/<version>/<
 
 ## Related Tools
 
+- **[pg-clusterbackup product page](https://dozent.net/produkte/pg-clusterbackup)** (German) — overview of the tool on dozent.net.
 - **[PostgreSQL Konfigurator](https://dozent.net/produkte/postgresql-konfigurator)** — A web-based tool to generate optimized, hardware-tailored `postgresql.conf` configurations (memory sizing, connection limits, checkpoint, and WAL tuning).
 
 ## License & Disclaimer
