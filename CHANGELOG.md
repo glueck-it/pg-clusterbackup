@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.1 (2026-12-29)
+
+- Bash: a data directory with a space in its path was not found through `pgdata_globs`.
+- PHP: without `date.timezone` in `php.ini`, the script still ran in UTC if `/etc/localtime` is a file instead
+  of a link or `TZ` has the POSIX format (`CET-1CEST`), so backups could land in the previous day's folder.
+- Documentation: debug level `0` never switched the log off, it reduces it to progress and errors. SPEC.md now
+  names the Windows default paths.
+
 ## 1.9.0 (2026-12-29)
 
 Result of an audit of all three ports against SPEC.md, most of it now covered by `tests/`.

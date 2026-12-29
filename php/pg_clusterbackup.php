@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * pg_clusterbackup 1.9.0
+ * pg_clusterbackup 1.9.1
  * Backs up every database of every running PostgreSQL cluster/instance on the host into separate files.
  * Don't edit the source, create an ini file instead.
  * Full behavior contract: see SPEC.md. Changes: see CHANGELOG.md. Requires PHP 8.0+.
@@ -14,7 +14,7 @@ declare(strict_types=1);
  * add to cron with or without any parameters (if you edit the .ini)
  **/
 class pg_clusterbackup {
-  public const VERSION = '1.9.0';
+  public const VERSION = '1.9.1';
 
   private const DEBUG_LOG     = 1;
   private const DEBUG_TERSE   = 2;
@@ -629,7 +629,7 @@ class pg_clusterbackup {
 
       -i      path and filename for ini file
       -h      hostname (default is system hostname)
-      -d      debug level 0=off, 1=log (default), 2=terse, 3=verbose
+      -d      debug level 0=basic, 1=log (default), 2=terse, 3=verbose
 
       Folders
       -D     backup dir
@@ -648,31 +648,17 @@ class pg_clusterbackup {
 
 /**
  * PHP CLI without date.timezone in php.ini uses UTC, so between midnight and the UTC offset the backups landed
- * in the previous day's folder. Use the system time zone instead, like the bash port (date '+%Y%m%d').
+ * in the previous day's folder. Use the offset of the system instead, like the bash port (date '+%Y%m%d').
+ * PHP needs a zone name: any zone that has this offset now will do.
  */
 function pg_clusterbackup_system_timezone(): void {
   // ini_get() reports the built-in default "UTC" when nothing is configured; get_cfg_var() only sees php.ini and -d
-  $configured = get_cfg_var('date.timezone');
-  if (is_string($configured) && $configured !== '') {
+  if((string)get_cfg_var('date.timezone') !== '') return;
+  $offset = trim((string)shell_exec('date +%z'));
+  foreach(timezone_identifiers_list() as $name) {
+    if((new DateTime('now', new DateTimeZone($name)))->format('O') !== $offset) continue;
+    date_default_timezone_set($name);
     return;
-  }
-  $candidates = [];
-  $env = getenv('TZ');
-  if (is_string($env) && $env !== '') {
-    $candidates[] = ltrim($env, ':');
-  }
-  if (is_readable('/etc/timezone')) {
-    $candidates[] = trim((string)file_get_contents('/etc/timezone'));
-  }
-  $link = @readlink('/etc/localtime');
-  if (is_string($link) && ($pos = strpos($link, 'zoneinfo/')) !== false) {
-    $candidates[] = substr($link, $pos + strlen('zoneinfo/'));
-  }
-  foreach ($candidates as $tz) {
-    if ($tz !== '' && in_array($tz, timezone_identifiers_list(DateTimeZone::ALL_WITH_BC), true)) {
-      date_default_timezone_set($tz);
-      return;
-    }
   }
 }
 

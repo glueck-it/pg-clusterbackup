@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    pg_clusterbackup 1.9.0 (PowerShell port)
+    pg_clusterbackup 1.9.1 (PowerShell port)
 
 .DESCRIPTION
     Backs up every database of every running PostgreSQL instance on the host into separate
@@ -50,7 +50,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$Version = '1.9.0'
+$Version = '1.9.1'
 
 $DEBUG_LOG     = 1
 $DEBUG_TERSE   = 2
@@ -576,7 +576,7 @@ You can combine -IniWrite with other options to generate an ini file with those 
 
 -i / -IniFile               path and filename for ini file
 -h / -Hostname              hostname (default is system hostname)
--DebugLevel (-dl)           debug level 0=off, 1=log (default), 2=terse, 3=verbose
+-DebugLevel (-dl)           debug level 0=basic, 1=log (default), 2=terse, 3=verbose
 
 Folders
 -D / -BackupDir             backup dir

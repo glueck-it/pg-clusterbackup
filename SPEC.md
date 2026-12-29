@@ -51,7 +51,7 @@ guarantees, not distro conventions:
    it's the same mechanism `pg_ctl`/`pg_isready` rely on, not something specific to RHEL.
 5. `cluster` name: RHEL has no user-facing cluster name, so use `main` — there is normally only
    one instance per version, so this does not collide. (A future multi-instance-per-version setup
-   on RHEL would need a real name source; out of scope for 1.3.0.)
+   on RHEL would need a real name source; out of scope.)
 
 ### 3. Windows service enumeration (PowerShell)
 
@@ -99,7 +99,7 @@ implementations must connect via `-h localhost -p <port>` instead.
 | `-T`  |               | path  | `/tmp`                          | temp directory for in-progress dumps      |
 | `-L`  |               | path  | value of `-D`                   | log directory                             |
 | `-F`  |               | c/t/p | `c`                              | `pg_dump` format                          |
-| `-d`  |               | 0-3   | `1`                              | debug/log level (0=off,1=log,2=terse,3=verbose) |
+| `-d`  |               | 0-3   | `1`                              | debug/log level (0=basic: progress and errors, 1=log, 2=terse, 3=verbose) |
 | `-n`  |               | int   | `7`                              | number of complete daily generations to keep (from 1) |
 | `-j`  |               | int   | `1`                              | max concurrent `pg_dump` processes per cluster |
 | `-C`  |               | int   | `1`                              | max concurrent cluster backups                 |
@@ -135,7 +135,8 @@ keeps `-D`/`-BackupDir`, but debug level is `-DebugLevel` (alias `-dl`) instead 
 `-ParallelClusters` (aliases `-C`, `-cj`), `-Z` is `-Compression`, `-n` is `-MaxKeep` (so `-DryRun` / alias `-WhatIf` replaces `-N`),
 `--exclude` is `-ExcludeDatabases`, `--include` is `-IncludeDatabases`, and `--ping-url` is `-PingUrl`.
 It also uses full names for the long options (`-Help`, `-IniWrite`, `-IniShow`, `-Email`) rather than
-`--double-dash` syntax, since that isn't idiomatic PowerShell. Behavior is otherwise identical.
+`--double-dash` syntax, since that isn't idiomatic PowerShell. The defaults
+are Windows paths: `C:\Backup\PostgreSQL` for `-D` and `%TEMP%` for `-T`. Behavior is otherwise identical.
 
 ## Parallel database dumps and parallel cluster backups
 

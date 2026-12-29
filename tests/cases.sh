@@ -162,7 +162,20 @@ check 'the same data directory found twice is backed up once' [ "$RC" -eq 0 -a "
 reset; printf 'pgdata_globs = "/var/lib/postgresql/*/*"\n' > /opt/pgcb/pg_clusterbackup.ini; backup
 check 'two clusters with the same name are refused, not overwritten' [ "$RC" -eq 1 ]
 check 'two clusters with the same name are named as the reason' mailed 'Two running clusters'
+reset; mkdir "$T/with space"; ln -s "/var/lib/postgresql/$VERSION/main" "$T/with space/link"
+printf 'pgdata_globs[] = "%s"\n' "$T/with space/*" > /opt/pgcb/pg_clusterbackup.ini; backup
+check 'data directory with a space in its path is found' [ -s "$(dir main)/app.cus" ]
 mv /usr/bin/pg_lsclusters.real /usr/bin/pg_lsclusters
+
+# The date directory follows the system time zone. Of these two zones, one always has another date than UTC.
+if (( 10#$(date -u +%H) >= 10 )); then zone=Pacific/Kiritimati posix=XXX-14; else zone=Pacific/Pago_Pago posix=XXX11; fi
+localtime="$(readlink /etc/localtime)"
+rm /etc/localtime; cp "/usr/share/zoneinfo/$zone" /etc/localtime
+reset; backup
+check 'time zone: /etc/localtime is a file, not a link' [ -d "$B/$(date +%Y%m%d)" ]
+ln -sf "$localtime" /etc/localtime
+reset; TZ=$posix backup
+check 'time zone: TZ in POSIX format' [ -d "$B/$(TZ=$posix date +%Y%m%d)" ]
 
 reset; backup --exclude 'test_*'
 check 'filters are case-sensitive' [ -s "$(dir main)/Test_One.cus" -a ! -e "$(dir main)/test_two.cus" ]

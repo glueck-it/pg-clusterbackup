@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# pg_clusterbackup 1.9.0 (bash port)
+# pg_clusterbackup 1.9.1 (bash port)
 # Backs up every database of every running PostgreSQL cluster/instance on the host into
 # separate files. Don't edit the defaults here — create an ini file instead.
 # Full behavior contract: see SPEC.md. Changes: see CHANGELOG.md.
@@ -14,7 +14,7 @@
 # Requires bash 4.4+ (`wait -n`, name references, empty arrays under `set -u`).
 set -uo pipefail
 
-VERSION="1.9.0"
+VERSION="1.9.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DEBUG_LOG=1
@@ -217,6 +217,7 @@ detect_clusters() {
 
 scan_instances() {
   local pattern datadir running port socketdir
+  local IFS=    # a pattern may contain spaces
   for pattern in "${PGDATA_GLOBS[@]}"; do
     for datadir in $pattern; do
       [[ -f "${datadir}/PG_VERSION" ]] || continue
@@ -594,7 +595,7 @@ You can combine --ini-write with other options to generate an ini file with thos
 
 -i      path and filename for ini file
 -h      hostname (default is system hostname)
--d      debug level 0=off, 1=log (default), 2=terse, 3=verbose
+-d      debug level 0=basic, 1=log (default), 2=terse, 3=verbose
 
 Folders
 -D     backup dir
