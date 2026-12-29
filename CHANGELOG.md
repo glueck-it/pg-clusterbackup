@@ -1,5 +1,74 @@
 # Changelog
 
+## 1.9.0 (2026-12-29)
+
+Result of an audit of all three ports against SPEC.md, most of it now covered by `tests/`.
+
+**Check before updating**
+
+- No default mail recipient any more (see below): set `email` if you want to receive the log. An ini file
+  written with `--ini-write` can still contain the old default `monitor@ibou.net`, replace it.
+- Bash: mail is sent through `/usr/sbin/sendmail`, as in the PHP port, no longer through `mail`.
+- Unknown options, missing values, a missing `-i` file and invalid settings now stop the script instead of
+  being ignored. In the PHP port, write `-n 14` or `-n=14`, not `-n14`.
+- The PHP port exits with code 1 after a failed run (was 0).
+- `--exclude`/`--include` are case-sensitive in all ports, like database names in PostgreSQL. PHP and
+  PowerShell ignored case before: check your patterns, a database may be selected differently now.
+- A run that finds no running cluster fails instead of reporting success.
+- On Linux only root and `postgres` can run it; every other user failed before as well, now with a reason.
+
+**Security and privacy**
+
+- Up to 1.8.1, a run without an `email` setting sent its log to the author's address if the host was able to
+  send mail (Windows: only with `smtp_server`). The log contains the host name and the names of clusters
+  and databases, not the dumps. There is no default recipient any more. If you cannot update yet, set
+  `email` to an address of your own.
+- Bash, PHP (since 1.7.0): with a shared `tempdir` like the default `/tmp`, a local user could create the
+  cluster temp directory first and read the dumps, including the password hashes in `globals.sql`.
+- PHP: `format` was inserted into a shell command unescaped. All ports: a database name like `-x` or
+  `host=...` was read as an option or connection string by `pg_dump`, and a name with `../` led out of the
+  backup directory.
+- PHP: through a link planted in `/tmp`, the lock file let a local user create empty files as root. Bash,
+  PHP: a file planted there blocked all backups. For root the lock file now lies in `/run`.
+
+**Backups that were missing or lost**
+
+- PHP: every dump was treated as failed on PHP 8.0 to 8.2 (e.g. Debian 12, RHEL 9).
+- PowerShell: in 5.1 every dump was treated as failed (empty exit code); in 7 the run ended with an error on
+  hosts with a single major version. Paths with spaces, database filters and `-ParallelClusters` did not
+  work in either.
+- PHP: with `-C` the background processes ignored `-i` and the command line and wrote to the default
+  directory. `-i path` was not read at all.
+- `-n 0` deleted every generation including the new one.
+- Rotation counted what failed runs left behind as generations and so deleted good backups too early.
+  It also deleted from directories like `20260101_keep`. In Bash it never ran if `backupdir` was a symlink.
+- A failing `pg_lsclusters` or a missing `jq` was reported as success.
+- Two data directories of the same major version (without `pg_lsclusters`) overwrote each other.
+- A full backup disk could destroy the good dump of the same day.
+- PHP, PowerShell: a database with a line break in its name was skipped silently.
+- PowerShell: databases with non-ASCII names could not be dumped.
+- Bash, PHP: the partial dump of a failed run stayed in `tempdir` and could block the following runs.
+
+**Messages**
+
+- With `-C`, the log of the clusters was missing from the mail, and Bash sent failure mail and ping twice.
+- Bash: no mail was sent on RHEL-family systems (`mail -a` means attachment there).
+- Messages of `psql`, `pg_dump` and `pg_dumpall` are part of the log. Failed pings and mails are logged.
+- PHP: `-d` had no effect. A dry run now shows its plan on the terminal and sends no pings.
+- `manifest.json` stays valid with special characters in database names.
+
+**Other fixes**
+
+- Bash: `-D` without a value ended in an endless loop, an exclude list starting with a comma was ignored,
+  unquoted ini values were ignored, and empty values could not override the ini file.
+- A `.psqlrc` of `postgres` or a server warning no longer ends up in the list of databases.
+- The example ini file pointed `tempdir` to a directory `postgres` cannot access.
+
+**Internal**
+
+- PHP starts programs without a shell. Every port has one worker pool instead of two copies.
+- Added `tests/run-linux.sh` and `tests/run-windows.ps1`.
+
 ## 1.8.1
 
 - Fixed (PHP, Bash; since 1.7.0): the per-cluster temp directory was created by root with mode `0700`, so
@@ -108,7 +177,3 @@ Initial public release. Rewrite of a long-standing internal script, hardened for
 - Fixed the executable bit not being tracked correctly by git on Windows.
 - `logdir` is now created before first use, and the example config points it at its own
   subfolder instead of the backup root.
-
-## Unreleased
-
-Nothing pending right now.

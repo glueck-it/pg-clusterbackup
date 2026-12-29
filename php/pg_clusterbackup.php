@@ -1,699 +1,648 @@
 #!/usr/bin/php
 <?php
+declare(strict_types=1);
+
 /**
- * pg_clusterbackup 1.8.1
- * A class which backups all PostgreSQL clusters with all databases in separate files
- * Don't edit the source, create a ini-file
+ * pg_clusterbackup 1.9.0
+ * Backs up every database of every running PostgreSQL cluster/instance on the host into separate files.
+ * Don't edit the source, create an ini file instead.
+ * Full behavior contract: see SPEC.md. Changes: see CHANGELOG.md. Requires PHP 8.0+.
  *
  * usage sample:
  * ./pg_clusterbackup.php --ini-write
  * ./pg_clusterbackup.php -D /backup/folder --email mail@to.me
- * additional parameters will also saved in ini-file
- * edit/modify the file pg_clusterbackup.ini for your behaviour or set values with -xy=123 and --ini-write to persist it
  * add to cron with or without any parameters (if you edit the .ini)
- *
- * Changelog:
- * 1.8.1
- * - fixed per-cluster temp dir (since 1.7.0) being created by root with mode 0700: pg_dump/pg_dumpall run as
- *   postgres could not write into it, every backup aborted with "Permission denied". The dir now belongs to postgres.
- * - fixed date folder and log times in UTC when php.ini sets no date.timezone: the system time zone is used now
- *   (TZ, /etc/timezone, /etc/localtime), as in the bash port
- * 1.8.0
- * - added database include/exclude filters (exclude_databases, include_databases, --exclude, --include)
- * - added pg_database_size querying and pre-flight disk space check (min_free_space_gb)
- * - added dry-run simulation mode (-N / --dry-run)
- * - added compression level tuning (-Z / --compress / compression)
- * - added backup manifest (manifest.json) per cluster
- * - added healthcheck / monitoring webhook (ping_url / --ping-url)
- * 1.7.0
- * - added -C/parallel_clusters: dump up to N clusters concurrently (default 1 = unchanged sequential behavior).
- * - added per-cluster tempdir isolation (<tempdir>/<version>_<cluster>/) to prevent file collisions.
- * - added per-cluster rotation immediately after each cluster backup completes.
- * - added cluster prefix [<cluster>] to cluster-specific log lines for clean interleaved logging.
- * 1.6.0
- * - added -j/parallel_jobs: dump up to N databases per cluster concurrently via proc_open()
- *   worker pool (default 1 = unchanged sequential behavior). See SPEC.md "Parallel database
- *   dumps" -- deliberately not pg_dump's own -j, which requires the directory format.
- * 1.5.0
- * - no functional changes; version bumped to match the 1.5.0 project release (PowerShell port added)
- * 1.4.0
- * - no functional changes; version bumped to match the 1.4.0 project release (bash port added)
- * 1.3.0
- * - added RHEL/CentOS/Rocky/Alma support: falls back to scanning pgdata_globs + postmaster.pid
- *   when pg_lsclusters isn't installed (see SPEC.md "Cluster / instance discovery")
- * - fixed ini_get_settings() writing array settings under a [section] header, which caused every
- *   setting written after it to be silently nested inside that array on the next --ini-write/read
- * 1.2.0
- * - fixed load_ini() referencing an undefined $conf variable (fatal TypeError after first --ini-write)
- * - fixed getopt() to actually parse -D/-T/-L/-F/-h/-d/-n/--email (previously silently ignored)
- * - fixed mkdir() using decimal 700 instead of octal 0700 permissions
- * - old backups are now only deleted after a successful backup run, not before
- * - shell arguments are now escaped (escapeshellarg) to avoid breakage/injection on special characters
- * - rename() between tempdir/backupdir now falls back to copy+unlink for cross-filesystem moves, and errors are checked
- * - fixed fatal error in the catch-block when construction itself fails (undefined $pg)
- * - added a lock file so overlapping cron runs can't corrupt each other's temp files
- * - restrict umask so temp dump files aren't world-readable
- *
  **/
 class pg_clusterbackup {
-  public const VERSION = '1.8.1';
+  public const VERSION = '1.9.0';
 
-  public const DEBUG_NONE    = 0;
-  public const DEBUG_LOG     = 1;
-  public const DEBUG_TERSE   = 2;
-  public const DEBUG_VERBOSE = 3;
+  private const DEBUG_LOG     = 1;
+  private const DEBUG_TERSE   = 2;
+  private const DEBUG_VERBOSE = 3;
 
-  public  array  $settings = [];
-  public  bool   $debug    = false;
-  public  int    $debug_level = self::DEBUG_TERSE;
-  public  array  $log      = [];
-  private string $logfile  = '';
+  /** command line option => setting */
+  private const OPTIONS = [
+    '-i'         => 'ini_file',
+    '-h'         => 'hostname',
+    '-D'         => 'backupdir',
+    '-T'         => 'tempdir',
+    '-L'         => 'logdir',
+    '-F'         => 'format',
+    '-d'         => 'debug_level',
+    '-n'         => 'maxkeep',
+    '-j'         => 'parallel_jobs',
+    '-C'         => 'parallel_clusters',
+    '-Z'         => 'compression',
+    '--compress' => 'compression',
+    '--exclude'  => 'exclude_databases',
+    '--include'  => 'include_databases',
+    '--ping-url' => 'ping_url',
+    '--email'    => 'email',
+  ];
 
-  private ?string $ini_file = null;
-  private $lock_fp  = null;
+  private array  $log       = [];
+  private string $logfile   = '';
+  private bool   $is_worker = false;
+  /** command prefix that runs a program as the system user postgres */
+  private array  $as_postgres = [];
+  private $lock_fp = null;
 
-  public function __construct($conf=[]) {
-    umask(0077);
-    if(empty($conf)) $conf = $this->args();
-    $this->conf($conf);
-    $this->settings['logdir'] ??= '';
-    $this->checkdir($this->settings['logdir']);
-    $this->logfile = "{$this->settings['logdir']}/pg_backupcluster.log";
-    $this->log(print_r($this->settings, true), self::DEBUG_VERBOSE);
-  }
+  public function __construct(private array $settings) {}
 
-  public function conf($conf) {
-    $this->ini_file                = $conf['i']        ?? dirname(__FILE__).'/pg_clusterbackup.ini';
-    $this->settings = $this->load_ini($this->ini_file);
-    $this->settings['hostname']    = $conf['h']        ?? $this->settings['hostname']    ?? gethostname();
-    $this->settings['backupdir']   = $conf['D']        ?? $this->settings['backupdir']   ?? '/data/backup/postgresql';
-    $this->settings['tempdir']     = $conf['T']        ?? $this->settings['tempdir']     ?? '/tmp';
-    $this->settings['email']       = $conf['email']    ?? $this->settings['email']       ?? 'monitor@ibou.net';
-    $this->settings['maxkeep']     = intval($conf['n'] ?? $this->settings['maxkeep']     ?? 7);
-    $this->settings['format']      = $conf['F']        ?? $this->settings['format']      ?? 'c'; # Custom Format
-    $this->settings['logdir']      = $conf['L']        ?? $this->settings['logdir']      ?? $this->settings['backupdir'];
-    $this->settings['debug_level'] = $conf['d']        ?? $this->settings['debug_level'] ?? self::DEBUG_LOG;
-    $this->settings['pgdata_globs'] ??= ['/var/lib/pgsql/data', '/var/lib/pgsql/*/data'];
-    $this->settings['parallel_jobs'] = intval($conf['j'] ?? $this->settings['parallel_jobs'] ?? 1);
-    $this->settings['parallel_clusters'] = intval($conf['C'] ?? $this->settings['parallel_clusters'] ?? 1);
+  // ---------- settings ----------
 
-    // v1.8.0 new options
-    $this->settings['exclude_databases'] = $conf['exclude'] ?? $this->settings['exclude_databases'] ?? '';
-    $this->settings['include_databases'] = $conf['include'] ?? $this->settings['include_databases'] ?? '';
-    $this->settings['min_free_space_gb'] = intval($conf['min_free_space_gb'] ?? $this->settings['min_free_space_gb'] ?? 0);
-    $this->settings['compression']       = $conf['Z'] ?? $conf['compress'] ?? $this->settings['compression'] ?? '';
-    $this->settings['ping_url']          = $conf['ping-url'] ?? $this->settings['ping_url'] ?? '';
-    $this->settings['dry_run']           = isset($conf['N']) || isset($conf['dry-run']) || !empty($this->settings['dry_run']);
-
-    $this->help(isset($conf['help']));
-  }
-
-  private function load_ini($ini) {
-    if(file_exists($ini)) {
-      $parsed = parse_ini_file($ini, true, INI_SCANNER_TYPED);
-      return $parsed === false ? [] : $parsed;
+  /** Defaults, then the ini file, then the command line. */
+  private static function read_settings(string $ini_file, array $cli): array {
+    $ini = [];
+    if(is_file($ini_file)) {
+      $ini = parse_ini_file($ini_file, false, INI_SCANNER_RAW);
+      if($ini === false) throw new InvalidArgumentException("cannot read ini file: {$ini_file}");
     }
-    return [];
+    $settings = $cli + $ini + [
+      'hostname'          => (string)gethostname(),
+      'backupdir'         => '/data/backup/postgresql',
+      'tempdir'           => '/tmp',
+      'logdir'            => '',
+      'email'             => '',
+      'maxkeep'           => '7',
+      'format'            => 'c',
+      'debug_level'       => '1',
+      'parallel_jobs'     => '1',
+      'parallel_clusters' => '1',
+      'compression'       => '',
+      'exclude_databases' => '',
+      'include_databases' => '',
+      'ping_url'          => '',
+      'min_free_space_gb' => '0',
+      'dry_run'           => '0',
+      'pgdata_globs'      => ['/var/lib/pgsql/data', '/var/lib/pgsql/*/data'],
+    ];
+    $settings['pgdata_globs'] = (array)$settings['pgdata_globs'];
+    if($settings['logdir'] === '') $settings['logdir'] = $settings['backupdir'];
+    return $settings;
   }
 
-  public function ini_get_settings() : string {
-    $out = [];
+  /** Returns a message for the first invalid setting, if there is one. */
+  private function invalid_setting(): ?string {
+    foreach(['maxkeep', 'parallel_jobs', 'parallel_clusters'] as $key) {
+      if(!preg_match('/^[1-9]\d{0,8}$/D', $this->settings[$key])) return "{$key} must be a number from 1: {$this->settings[$key]}";
+    }
+    foreach(['debug_level', 'min_free_space_gb'] as $key) {
+      if(!preg_match('/^(0|[1-9]\d{0,8})$/D', $this->settings[$key])) return "{$key} must be a number from 0: {$this->settings[$key]}";
+    }
+    foreach(['backupdir', 'tempdir', 'logdir'] as $key) {
+      if(!str_starts_with($this->settings[$key], '/')) return "{$key} must be an absolute path: {$this->settings[$key]}";
+    }
+    if(!in_array($this->settings['dry_run'], ['0', '1'], true)) return "dry_run must be 0 or 1: {$this->settings['dry_run']}";
+    if(!in_array($this->settings['format'], ['c', 't', 'p'], true)) return "format must be c, t or p: {$this->settings['format']}";
+    return null;
+  }
+
+  private function render_ini(): string {
+    $out = '';
     foreach($this->settings as $key => $value) {
-      if(is_array($value)) {
-        foreach($value as $v) $out[] = sprintf("%-20s = \"%s\"", "{$key}[]", $v);
-      }
-      else {
-        // don't serialize runtime flags
-        if(in_array($key, ['dry_run'])) continue;
-        $out[] = sprintf("%-20s = \"%s\"", $key, $value);
-      }
+      if($key === 'dry_run') continue;
+      $name = is_array($value) ? "{$key}[]" : $key;
+      foreach((array)$value as $v) $out .= sprintf("%-20s = \"%s\"\n", $name, $v);
     }
-    return implode("\n", $out)."\n";
+    return $out;
   }
 
-  public function ini_write() {
-    file_put_contents($this->ini_file, $this->ini_get_settings());
+  private function is_dry_run(): bool {
+    return $this->settings['dry_run'] === '1';
   }
 
-  public function ping(string $endpoint='', string $msg='') {
-    if(empty($this->settings['ping_url'])) return;
-    $url = rtrim($this->settings['ping_url'], '/');
-    if(!empty($endpoint)) {
-      $url .= '/' . ltrim($endpoint, '/');
-    }
-    $ctx = stream_context_create([
-      'http' => [
-        'method'  => empty($msg) ? 'GET' : 'POST',
-        'header'  => "Content-type: text/plain\r\n",
-        'content' => $msg,
-        'timeout' => 10,
-        'ignore_errors' => true
-      ]
-    ]);
-    @file_get_contents($url, false, $ctx);
+  // ---------- logging / lock / helpers ----------
+
+  private function log(string $txt, int $level=0, ?string $cluster=null): void {
+    if((int)$this->settings['debug_level'] < $level) return;
+    $prefix = $this->is_dry_run() ? '[DRY-RUN] ' : '';
+    if($cluster !== null) $prefix .= "[{$cluster}] ";
+    $line = date('Y-m-d H:i:s')." {$prefix}{$txt}";
+    $this->log[] = $line;
+    // A worker hands its lines to the main process on stdout; a dry run shows them on the terminal.
+    if($this->is_worker || $this->is_dry_run()) echo $line, PHP_EOL;
+    if($this->logfile !== '' && !$this->is_dry_run()) file_put_contents($this->logfile, $line.PHP_EOL, FILE_APPEND | LOCK_EX);
   }
 
-  public function mail($status='🟢 OK') {
-    if($this->settings['dry_run']) {
-      $status = '🟡 DRY-RUN';
-    }
-    if(!empty($this->settings['email']) and !empty($this->log)) {
-      @mail($this->settings['email'], '=?utf-8?B?'.base64_encode("{$status} {$this->settings['hostname']} PG Backup Log").'?=', implode("\r\n", $this->log), ['From'=> "root@{$this->settings['hostname']}"]);
+  private function ping(string $endpoint='', string $msg=''): void {
+    if($this->settings['ping_url'] === '' || $this->is_dry_run()) return;
+    $url = rtrim($this->settings['ping_url'], '/').($endpoint === '' ? '' : "/{$endpoint}");
+    $ctx = stream_context_create(['http' => [
+      'method'  => $msg === '' ? 'GET' : 'POST',
+      'header'  => "Content-type: text/plain\r\n",
+      'content' => $msg,
+      'timeout' => 10,
+    ]]);
+    if(@file_get_contents($url, false, $ctx) === false) {
+      // The message starts with the URL, which is a secret with most services.
+      $reason = preg_replace('/^file_get_contents\(.*?\): /', '', error_get_last()['message'] ?? 'unknown error');
+      $this->log('Ping '.($endpoint ?: 'success')." failed: {$reason}");
     }
   }
 
-  public function checkdir(string $dir) {
-    if(!is_dir($dir)) {
-      if(!$this->settings['dry_run']) {
-        mkdir($dir, 0700, true);
+  private function mail(string $status): void {
+    if($this->is_dry_run()) $status = '🟡 DRY-RUN';
+    if($this->settings['email'] === '' || !$this->log) return;
+    $subject = '=?utf-8?B?'.base64_encode("{$status} {$this->settings['hostname']} PG Backup Log").'?=';
+    $headers = ['From' => "root@{$this->settings['hostname']}", 'Content-Type' => 'text/plain; charset=utf-8'];
+    if(!@mail($this->settings['email'], $subject, implode("\r\n", $this->log), $headers)) {
+      $this->log('Mail could not be sent');
+      fwrite(STDERR, 'Mail could not be sent'.PHP_EOL);
+    }
+  }
+
+  private function make_dir(string $dir): void {
+    if($this->is_dry_run() || is_dir($dir)) return;
+    // Parallel workers may create the same date directory at the same moment.
+    if(!@mkdir($dir, 0700, true) && !is_dir($dir)) throw new RuntimeException("Cannot create directory {$dir}");
+  }
+
+  /**
+   * The per-cluster temp dir is written by pg_dump/pg_dumpall running as postgres, so it must belong to
+   * postgres. An existing one is never reused: it is a leftover of an aborted run, or another user has
+   * planted it in a shared tempdir like /tmp to read the dumps -- see SPEC.md "Per-cluster temp isolation".
+   */
+  private function make_dump_dir(string $dir, string $cluster): void {
+    if($this->is_dry_run()) return;
+    $this->exec(['rm', '-rf', '--', $dir], $cluster);
+    if(!@mkdir($dir, 0700)) throw new RuntimeException("Cannot create temp dir {$dir}");
+    if($this->as_postgres) $this->exec(['chown', '-h', 'postgres:', $dir], $cluster);
+  }
+
+  /**
+   * Moves a dump to its final place. Across filesystems rename() copies: under its own name first, so that a
+   * full disk cannot destroy a good dump of the same day.
+   */
+  private function move_file(string $from, string $to): void {
+    if(@rename($from, "{$to}.part") && @rename("{$to}.part", $to)) return;
+    $reason = error_get_last()['message'] ?? 'unknown error';
+    @unlink("{$to}.part");
+    throw new RuntimeException("Failed to move {$from} to {$to}: {$reason}");
+  }
+
+  private function format_bytes(float $bytes): string {
+    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    for($i = 0; $bytes >= 1024 && $i < 4; $i++) $bytes /= 1024;
+    return sprintf('%.2f %s', $bytes, $units[$i]);
+  }
+
+  private function check_disk_space(): void {
+    $minGb = (int)$this->settings['min_free_space_gb'];
+    if($minGb === 0) return;
+    foreach(['backupdir', 'tempdir'] as $key) {
+      $path = $this->settings[$key];
+      while(!is_dir($path)) $path = dirname($path);
+      $free = disk_free_space($path);
+      if($free === false) throw new RuntimeException("Cannot determine free disk space on {$key} ({$path})");
+      $this->log("Checking free disk space on {$key} ({$path}): ".$this->format_bytes($free), self::DEBUG_VERBOSE);
+      if($free < $minGb * 1024 ** 3) {
+        throw new RuntimeException("Insufficient disk space on {$key} ({$path}): ".$this->format_bytes($free)." free, required: {$minGb} GB");
       }
     }
   }
 
   /**
-   * The per-cluster temp dir is written by pg_dump/pg_dumpall running as postgres (sudo -u postgres),
-   * so it must belong to postgres (see SPEC.md "Per-cluster temp isolation").
+   * One run per tempdir. The lock is held by the open file and ends with this process. For root it lies in
+   * /run: in a shared tempdir like /tmp any user could create the file first and block all backups.
    */
-  private function make_dump_dir(string $dir, string $cluster) {
-    if($this->settings['dry_run']) return;
-    if(function_exists('posix_geteuid') && posix_geteuid() === 0) {
-      if(!is_dir($dir) && !mkdir($dir, 0700, true)) throw new Exception("Cannot create temp dir {$dir}");
-      $this->exec('chown postgres: '.escapeshellarg($dir), $cluster);
-    } elseif(!is_dir($dir)) {
-      $this->exec('sudo -u postgres mkdir -p -m 0700 '.escapeshellarg($dir), $cluster);
+  private function lock(): void {
+    if($this->is_dry_run()) return;
+    $lockfile = $this->as_postgres
+      ? '/run/pg_clusterbackup'.str_replace('/', '_', preg_replace('#/$#', '', $this->settings['tempdir'])).'.lock'
+      : "{$this->settings['tempdir']}/pg_clusterbackup.lock";
+    $this->lock_fp = @fopen($lockfile, 'c');
+    if(!$this->lock_fp) throw new RuntimeException("Cannot open lock file: {$lockfile}");
+    if(!flock($this->lock_fp, LOCK_EX | LOCK_NB)) {
+      throw new RuntimeException("Another backup run seems to be in progress (lock: {$lockfile})");
     }
   }
 
-  public function format_bytes(int|float $bytes) : string {
-    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    for ($i = 0; $bytes >= 1024 && $i < 4; $i++) $bytes /= 1024;
-    return sprintf('%.2f %s', $bytes, $units[$i]);
+  // ---------- processes ----------
+
+  /** Starts a program without a shell: every argument reaches it unchanged. */
+  private function start_process(array $cmd, string $stdin=''): array {
+    $proc = proc_open($cmd, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+    if($proc === false) throw new RuntimeException("Failed to start {$cmd[0]}");
+    fwrite($pipes[0], $stdin);
+    fclose($pipes[0]);
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+    return ['proc' => $proc, 'pipes' => $pipes, 'out' => '', 'err' => ''];
   }
 
-  public function check_disk_space() {
-    $minGb = (int)$this->settings['min_free_space_gb'];
-    if($minGb <= 0) return;
-    $minBytes = $minGb * 1024 * 1024 * 1024;
+  /** Collects the output of a process. Returns its exit code once it has ended, null before. */
+  private function poll_process(array &$p): ?int {
+    // Status first: output written right before the end is still read below.
+    $status = proc_get_status($p['proc']);
+    $p['out'] .= stream_get_contents($p['pipes'][1]);
+    $p['err'] .= stream_get_contents($p['pipes'][2]);
+    if($status['running']) return null;
+    fclose($p['pipes'][1]);
+    fclose($p['pipes'][2]);
+    // Before PHP 8.3 proc_close() returns -1 once proc_get_status() has seen the end of the process.
+    proc_close($p['proc']);
+    return $status['exitcode'];
+  }
 
-    foreach (['backupdir', 'tempdir'] as $dirKey) {
-      $path = $this->settings[$dirKey];
-      if(!file_exists($path)) {
-        $checkPath = dirname($path);
-      } else {
-        $checkPath = $path;
+  private function log_messages(string $stderr, ?string $cluster): void {
+    foreach(explode("\n", trim($stderr)) as $line) {
+      if($line !== '') $this->log($line, 0, $cluster);
+    }
+  }
+
+  /** Runs a program and returns the lines it printed. */
+  private function exec(array $cmd, ?string $cluster=null): array {
+    $this->log(implode(' ', $cmd), self::DEBUG_VERBOSE, $cluster);
+    $p = $this->start_process($cmd);
+    while(($ret = $this->poll_process($p)) === null) usleep(10000);
+    $this->log_messages($p['err'], $cluster);
+    if($ret !== 0) throw new RuntimeException('Error on executing '.implode(' ', $cmd));
+    return $p['out'] === '' ? [] : explode("\n", rtrim($p['out'], "\n"));
+  }
+
+  /**
+   * Works through $queue with at most $max processes at a time. After the first failure no new process is
+   * started, the running ones may finish, then the failure is thrown.
+   *
+   * @param callable $start  fn($item): array  process from start_process()
+   * @param callable $finish fn($item, int $ret, array $process): void  called right after a process has
+   *                         ended, throws if the item has failed
+   */
+  private function run_pool(array $queue, int $max, callable $start, callable $finish): void {
+    $running = [];
+    $failure = null;
+    while(($queue && !$failure) || $running) {
+      while($queue && !$failure && count($running) < $max) {
+        $item = array_shift($queue);
+        try { $running[] = ['item' => $item, 'process' => $start($item)]; }
+        catch(RuntimeException $e) { $failure = $e; }
       }
-      $free = @disk_free_space($checkPath);
-      if($free !== false) {
-        $this->log("Checking free disk space on {$dirKey} ({$checkPath}): " . $this->format_bytes($free), self::DEBUG_VERBOSE);
-        if($free < $minBytes) {
-          throw new Exception("Insufficient disk space on {$dirKey} ({$checkPath}): " . $this->format_bytes($free) . " free, required: {$minGb} GB");
-        }
+      foreach($running as $idx => &$job) {
+        $ret = $this->poll_process($job['process']);
+        if($ret === null) continue;
+        try { $finish($job['item'], $ret, $job['process']); }
+        catch(RuntimeException $e) { $failure ??= $e; }
+        unset($running[$idx]);
       }
+      unset($job);
+      if($running) usleep(50000);
     }
+    if($failure) throw $failure;
   }
 
-  private function lock() {
-    if($this->settings['dry_run']) return;
-    $lockfile = "{$this->settings['tempdir']}/pg_clusterbackup.lock";
-    $this->lock_fp = fopen($lockfile, 'c');
-    if(!$this->lock_fp || !flock($this->lock_fp, LOCK_EX | LOCK_NB)) {
-      throw new Exception("Another backup run seems to be in progress (lock: {$lockfile})");
-    }
+  // ---------- cluster / instance discovery ----------
+
+  private function clusters(): array {
+    if(trim((string)shell_exec('command -v pg_lsclusters 2>/dev/null')) === '') return $this->scan_instances();
+    return json_decode(implode("\n", $this->exec(['pg_lsclusters', '-h', '-j'])), true, 512, JSON_THROW_ON_ERROR);
   }
 
-  private function unlock() {
-    if($this->lock_fp) {
-      flock($this->lock_fp, LOCK_UN);
-      fclose($this->lock_fp);
-      $this->lock_fp = null;
-    }
-  }
-
-  public function log(string $txt, $debug_level=0, ?string $cluster=null) {
-    if($this->debug_level >= $debug_level or $this->debug) {
-      $prefix = '';
-      if($this->settings['dry_run']) $prefix .= '[DRY-RUN] ';
-      if($cluster !== null) $prefix .= "[{$cluster}] ";
-      $line = sprintf('%s %s%s', date('Y-m-d H:i:s'), $prefix, $txt);
-      $this->log[] = $line;
-      if(!$this->settings['dry_run'] && !empty($this->logfile)) {
-        file_put_contents($this->logfile, $line.PHP_EOL , FILE_APPEND | LOCK_EX);
-      }
-    }
-  }
-
-  public function delete_cluster(string $version, string $cluster) {
-    $matches = glob("{$this->settings['backupdir']}/[0-9]*/{$version}/{$cluster}", GLOB_ONLYDIR);
-    if(!$matches) return;
-    rsort($matches);
-    $delete = array_slice($matches, $this->settings['maxkeep']);
-    foreach($delete as $d) {
-      if($this->settings['dry_run']) {
-        $this->log("would remove old backup directory {$d}", self::DEBUG_TERSE, $cluster);
-      } else {
-        $this->log("removing {$d}", self::DEBUG_TERSE, $cluster);
-        $this->exec('rm -rf '.escapeshellarg($d), $cluster);
-        $parent = dirname($d); // version dir
-        if(is_dir($parent) && count(scandir($parent)) <= 2) {
-          @rmdir($parent);
-        }
-        $grandparent = dirname($parent); // date dir
-        if(is_dir($grandparent) && count(scandir($grandparent)) <= 2) {
-          @rmdir($grandparent);
-        }
-      }
-    }
-  }
-
-  public function delete_empty_dates() {
-    if($this->settings['dry_run']) return;
-    $dateDirs = glob("{$this->settings['backupdir']}/[0-9]*", GLOB_ONLYDIR);
-    if(!$dateDirs) return;
-    foreach($dateDirs as $d) {
-      if(is_dir($d) && count(scandir($d)) <= 2) {
-        @rmdir($d);
-      }
-    }
-  }
-
-  public function clusters() {
-    if(trim((string)shell_exec('command -v pg_lsclusters 2>/dev/null'))) {
-      return json_decode(shell_exec('pg_lsclusters -h -j'), true);
-    }
-    return $this->scan_instances();
-  }
-
-  private function scan_instances() {
+  private function scan_instances(): array {
     $instances = [];
-    foreach($this->settings['pgdata_globs'] as $glob_pattern) {
-      foreach(glob($glob_pattern) as $datadir) {
-        $version_file = "{$datadir}/PG_VERSION";
-        if(!is_file($version_file)) continue;
-        $pidfile = "{$datadir}/postmaster.pid";
-        $running = is_file($pidfile);
-        $port = $socketdir = null;
-        if($running) {
-          $lines     = file($pidfile, FILE_IGNORE_NEW_LINES);
-          $port      = $lines[3] ?? null;
-          $socketdir = explode(',', $lines[4] ?? '')[0] ?: null;
-        }
+    foreach($this->settings['pgdata_globs'] as $pattern) {
+      foreach(glob($pattern) ?: [] as $datadir) {
+        if(!is_file("{$datadir}/PG_VERSION")) continue;
+        $running = is_file("{$datadir}/postmaster.pid");
+        $lines   = $running ? file("{$datadir}/postmaster.pid", FILE_IGNORE_NEW_LINES) : [];
         $instances[] = [
-          'version'   => trim(file_get_contents($version_file)),
+          'version'   => trim(file_get_contents("{$datadir}/PG_VERSION")),
           'cluster'   => 'main',
-          'running'   => $running ? 1 : 0,
-          'port'      => $port,
-          'socketdir' => $socketdir,
+          'running'   => (int)$running,
+          'port'      => $lines[3] ?? '',
+          'socketdir' => explode(',', $lines[4] ?? '')[0],
         ];
       }
     }
     return $instances;
   }
 
-  public function exec(string $cmd, ?string $cluster=null) {
-    $out = $ret = null;
-    exec($cmd, $out, $ret);
-    $this->log($cmd, $ret ? 0 : self::DEBUG_VERBOSE, $cluster);
-    $this->log(implode(PHP_EOL, $out), $ret ? self::DEBUG_LOG : self::DEBUG_VERBOSE, $cluster);
-    if($ret!=0) throw new Exception("Error on executing {$cmd}");
-    return $out;
-  }
+  // ---------- backup ----------
 
-  private function move_file(string $from, string $to) {
-    if($this->settings['dry_run']) return;
-    if(!rename($from, $to)) {
-      if(!copy($from, $to)) throw new Exception("Failed to move {$from} to {$to}");
-      unlink($from);
-    }
-  }
-
-  private function filter_databases(array $rawDatabases, string $cName): array {
-    $result = [];
-    $includes = array_filter(array_map('trim', explode(',', $this->settings['include_databases'] ?? '')));
-    $excludes = array_filter(array_map('trim', explode(',', $this->settings['exclude_databases'] ?? '')));
-
-    foreach ($rawDatabases as $entry) {
-      $parts = explode('|', trim($entry));
-      $db = $parts[0];
-      $size = isset($parts[1]) ? (int)$parts[1] : 0;
-      if(empty($db)) continue;
-
-      if(!empty($includes)) {
-        $matchedInclude = false;
-        foreach ($includes as $pattern) {
-          if(fnmatch($pattern, $db, FNM_CASEFOLD)) {
-            $matchedInclude = true;
-            break;
-          }
-        }
-        if(!$matchedInclude) {
-          $this->log("Skipping database {$db} (not matching include_databases)", self::DEBUG_VERBOSE, $cName);
-          continue;
-        }
+  /**
+   * Removes generations beyond the newest -n complete ones. globals.sql is written last, so it marks a
+   * complete generation; what failed runs left behind must not push good backups out.
+   */
+  private function delete_cluster(string $version, string $cluster, string $date): void {
+    $digits  = str_repeat('[0-9]', 8);
+    $matches = glob("{$this->settings['backupdir']}/{$digits}/{$version}/{$cluster}", GLOB_ONLYDIR) ?: [];
+    rsort($matches);
+    // In a dry run the generation of today is only planned.
+    $complete = (int)($this->is_dry_run() && !is_file("{$this->settings['backupdir']}/{$date}/{$version}/{$cluster}/globals.sql"));
+    foreach($matches as $dir) {
+      if($complete < (int)$this->settings['maxkeep']) {
+        if(is_file("{$dir}/globals.sql")) $complete++;
       }
-
-      if(!empty($excludes)) {
-        $matchedExclude = false;
-        foreach ($excludes as $pattern) {
-          if(fnmatch($pattern, $db, FNM_CASEFOLD)) {
-            $matchedExclude = true;
-            break;
-          }
-        }
-        if($matchedExclude) {
-          $this->log("Skipping database {$db} (matching exclude_databases)", self::DEBUG_LOG, $cName);
-          continue;
-        }
-      }
-
-      $result[] = ['name' => $db, 'raw_size' => $size];
-    }
-    return $result;
-  }
-
-  public function backup($cluster, $date) {
-    $cName = $cluster['cluster'];
-    $path = "{$this->settings['backupdir']}/{$date}/{$cluster['version']}/{$cName}";
-    $startTime = date('c');
-    $startEpoch = time();
-
-    $this->log("Starting backup Cluster: {$cName}", 0, $cName);
-    $this->checkdir($path);
-    $clustertemp = "{$this->settings['tempdir']}/{$cluster['version']}_{$cName}";
-    $this->make_dump_dir($clustertemp, $cName);
-
-    $manifest = [
-      'version'          => self::VERSION,
-      'cluster'          => $cName,
-      'pg_version'       => (string)$cluster['version'],
-      'date'             => $date,
-      'hostname'         => $this->settings['hostname'],
-      'start_time'       => $startTime,
-      'end_time'         => null,
-      'duration_seconds' => null,
-      'status'           => 'ok',
-      'databases'        => [],
-      'globals'          => null,
-    ];
-
-    try {
-      $socketdir = escapeshellarg($cluster['socketdir']);
-      $port      = escapeshellarg($cluster['port']);
-      $sql = "SELECT datname || '|' || pg_database_size(datname) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'";
-      $rawDatabases = $this->exec("sudo -u postgres psql -h {$socketdir} -p {$port} -U postgres --tuples-only -P format=unaligned -c ".escapeshellarg($sql), $cName);
-      
-      $databases = $this->filter_databases($rawDatabases, $cName);
-      if(count($databases) == 0) $this->log('No databases for backup!', 0, $cName);
-
-      $manifestDatabases = $this->backup_databases($databases, $path, $socketdir, $port, $cName, $clustertemp);
-      $manifest['databases'] = $manifestDatabases;
-
-      $this->log('Starting backup globals', self::DEBUG_LOG, $cName);
-      $globalsfile = "{$clustertemp}/globals.sql";
-      if($this->settings['dry_run']) {
-        $this->log("would dump globals to {$path}/globals.sql", self::DEBUG_LOG, $cName);
-        $manifest['globals'] = ['file' => 'globals.sql', 'size_bytes' => 0];
-      } else {
-        $this->exec("sudo -u postgres pg_dumpall -g -h {$socketdir} -p {$port} -f ".escapeshellarg($globalsfile), $cName);
-        $this->move_file($globalsfile, "{$path}/globals.sql");
-        $globalsSize = file_exists("{$path}/globals.sql") ? filesize("{$path}/globals.sql") : 0;
-        $manifest['globals'] = ['file' => 'globals.sql', 'size_bytes' => $globalsSize];
-      }
-
-      $endEpoch = time();
-      $manifest['end_time'] = date('c');
-      $manifest['duration_seconds'] = $endEpoch - $startEpoch;
-
-      if(!$this->settings['dry_run']) {
-        file_put_contents("{$path}/manifest.json", json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-      } else {
-        $this->log("would write {$path}/manifest.json", self::DEBUG_LOG, $cName);
-      }
-
-      $this->delete_cluster((string)$cluster['version'], $cName);
-    }
-    finally {
-      if(!$this->settings['dry_run'] && is_dir($clustertemp)) {
-        if(!@rmdir($clustertemp)) {
-          @exec('sudo -u postgres rmdir '.escapeshellarg($clustertemp).' 2>/dev/null');
-        }
-      }
-    }
-  }
-
-  private function backup_databases(array $databases, string $path, string $socketdir, string $port, string $cName, string $clustertemp): array {
-    $manifestData = [];
-    if($this->settings['dry_run']) {
-      foreach ($databases as $dbInfo) {
-        $db = $dbInfo['name'];
-        $rawSize = $dbInfo['raw_size'];
-        $this->log("would backup Database: {$db} (raw size: " . $this->format_bytes($rawSize) . ") to {$path}/{$db}.cus", 0, $cName);
-        $manifestData[$db] = [
-          'raw_size_bytes'    => $rawSize,
-          'backup_file'       => "{$db}.cus",
-          'backup_size_bytes' => 0,
-          'status'            => 'dry-run'
-        ];
-      }
-      return $manifestData;
-    }
-
-    $jobs    = max(1, (int)$this->settings['parallel_jobs']);
-    $queue   = $databases;
-    $running = [];
-    $failed  = null;
-
-    $compressFlag = '';
-    if(!empty($this->settings['compression'])) {
-      $comp = $this->settings['compression'];
-      if(is_numeric($comp)) {
-        $compressFlag = "-Z " . escapeshellarg($comp);
-      } else {
-        $compressFlag = "--compress=" . escapeshellarg($comp);
-      }
-    }
-
-    while(($queue && !$failed) || $running) {
-      while($queue && !$failed && count($running) < $jobs) {
-        $dbInfo = array_shift($queue);
-        $db = $dbInfo['name'];
-        $rawSize = $dbInfo['raw_size'];
-        $this->log("Starting backup Database: {$db} (raw size: " . $this->format_bytes($rawSize) . ")", 0, $cName);
-        $tempfile = "{$clustertemp}/{$db}.cus";
-        $cmd = "sudo -u postgres pg_dump -c -h {$socketdir} -p {$port} {$compressFlag} -F{$this->settings['format']} -f "
-             . escapeshellarg($tempfile)." ".escapeshellarg($db);
-        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-        if($proc === false) { $failed = "Failed to start pg_dump for {$db}"; break; }
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
-        $running[] = ['db' => $db, 'raw_size' => $rawSize, 'proc' => $proc, 'pipes' => $pipes, 'tempfile' => $tempfile, 'out' => ''];
-      }
-
-      foreach($running as $idx => &$job) {
-        $job['out'] .= stream_get_contents($job['pipes'][1]);
-        $job['out'] .= stream_get_contents($job['pipes'][2]);
-        if(!proc_get_status($job['proc'])['running']) {
-          fclose($job['pipes'][1]);
-          fclose($job['pipes'][2]);
-          $ret = proc_close($job['proc']);
-          if($ret !== 0) {
-            $failed = "Error dumping database {$job['db']}: {$job['out']}";
-          }
-          else {
-            $finalPath = "{$path}/{$job['db']}.cus";
-            $this->move_file($job['tempfile'], $finalPath);
-            $backupSize = file_exists($finalPath) ? filesize($finalPath) : 0;
-            $manifestData[$job['db']] = [
-              'raw_size_bytes'    => $job['raw_size'],
-              'backup_file'       => "{$job['db']}.cus",
-              'backup_size_bytes' => $backupSize,
-              'status'            => 'ok'
-            ];
-          }
-          unset($running[$idx]);
-        }
-      }
-      unset($job);
-      $running = array_values($running);
-      if($running) usleep(50000);
-    }
-
-    if($failed) throw new Exception($failed);
-    return $manifestData;
-  }
-
-  public function backupall() {
-    $this->lock();
-    $this->ping('start');
-
-    if($this->settings['dry_run']) {
-      $this->log('Running in DRY-RUN mode — no actual dumps or deletions will be performed.');
-    }
-
-    $this->check_disk_space();
-
-    $date = date('Ymd');
-    $this->checkdir("{$this->settings['backupdir']}/{$date}");
-    chdir($this->settings['tempdir']);
-
-    $clustersToRun = [];
-    foreach($this->clusters() as $c) {
-      if($c['running']==1) {
-        $clustersToRun[] = $c;
+      elseif($this->is_dry_run()) {
+        $this->log("would remove old backup directory {$dir}", self::DEBUG_TERSE, $cluster);
       }
       else {
+        $this->log("removing {$dir}", self::DEBUG_TERSE, $cluster);
+        // The new backup is complete, so this does not fail the run.
+        try { $this->exec(['rm', '-rf', '--', $dir], $cluster); }
+        catch(RuntimeException $e) { $this->log("Cannot remove old backup directory {$dir}", 0, $cluster); }
+        // Version and date directory, if they are empty now.
+        @rmdir(dirname($dir)) && @rmdir(dirname($dir, 2));
+      }
+    }
+  }
+
+  private function matches_any(string $name, string $patterns): bool {
+    foreach(explode(',', $patterns) as $pattern) {
+      if(trim($pattern) !== '' && fnmatch(trim($pattern), $name)) return true;
+    }
+    return false;
+  }
+
+  private function is_selected(string $db, string $cluster): bool {
+    if(trim($this->settings['include_databases'], ', ') !== '' && !$this->matches_any($db, $this->settings['include_databases'])) {
+      $this->log("Skipping database {$db} (not matching include_databases)", self::DEBUG_VERBOSE, $cluster);
+      return false;
+    }
+    if($this->matches_any($db, $this->settings['exclude_databases'])) {
+      $this->log("Skipping database {$db} (matching exclude_databases)", self::DEBUG_LOG, $cluster);
+      return false;
+    }
+    return true;
+  }
+
+  private function backup(array $cluster, string $date): void {
+    $clustertemp = "{$this->settings['tempdir']}/{$cluster['version']}_{$cluster['cluster']}";
+    try { $this->backup_cluster($cluster, $date, $clustertemp); }
+    // Also after a failure: a partial dump could fill the temp directory and block all following runs.
+    finally { if(!$this->is_dry_run()) $this->exec(['rm', '-rf', '--', $clustertemp], $cluster['cluster']); }
+    $this->delete_cluster((string)$cluster['version'], $cluster['cluster'], $date);
+  }
+
+  private function backup_cluster(array $cluster, string $date, string $clustertemp): void {
+    $cName   = $cluster['cluster'];
+    $version = (string)$cluster['version'];
+    $path    = "{$this->settings['backupdir']}/{$date}/{$version}/{$cName}";
+    $connect = ['-h', (string)$cluster['socketdir'], '-p', (string)$cluster['port']];
+    $start   = time();
+
+    $this->log("Starting backup Cluster: {$cName}", 0, $cName);
+    $this->make_dir($path);
+    $this->make_dump_dir($clustertemp, $cName);
+
+    // The size comes first because a database name may contain any character. Control characters become a
+    // slash, which is refused below: one line per database, and no name can hide behind a line break.
+    $sql = "SELECT pg_database_size(datname) || '|' || regexp_replace(datname, '[[:cntrl:]]', '/', 'g') FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname";
+    $databases = [];
+    foreach($this->exec([...$this->as_postgres, 'psql', '-X', ...$connect, '-U', 'postgres', '-d', 'postgres', '-At', '-c', $sql], $cName) as $line) {
+      [$size, $db] = explode('|', $line, 2) + [1 => ''];
+      if($db === '' || !$this->is_selected($db, $cName)) continue;
+      if(str_contains($db, '/')) {
+        throw new RuntimeException("Database name \"{$db}\" in cluster {$cName} cannot be used as a file name, add it to exclude_databases");
+      }
+      $databases[] = ['name' => $db, 'raw_size' => (int)$size];
+    }
+    if(!$databases) $this->log('No databases for backup!', 0, $cName);
+
+    if($this->is_dry_run()) {
+      foreach($databases as $db) {
+        $this->log("would backup Database: {$db['name']} (raw size: {$this->format_bytes($db['raw_size'])}) to {$path}/{$db['name']}.cus", 0, $cName);
+      }
+      $this->log("would dump globals to {$path}/globals.sql", self::DEBUG_LOG, $cName);
+      $this->log("would write {$path}/manifest.json", self::DEBUG_LOG, $cName);
+    }
+    else {
+      $manifest = $this->dump_databases($databases, $path, $connect, $cName, $clustertemp);
+
+      $this->log('Starting backup globals', self::DEBUG_LOG, $cName);
+      $this->exec([...$this->as_postgres, 'pg_dumpall', '-g', ...$connect, '-f', "{$clustertemp}/globals.sql"], $cName);
+      $this->move_file("{$clustertemp}/globals.sql", "{$path}/globals.sql");
+
+      $json = json_encode([
+        'version'          => self::VERSION,
+        'cluster'          => $cName,
+        'pg_version'       => $version,
+        'date'             => $date,
+        'hostname'         => $this->settings['hostname'],
+        'start_time'       => gmdate('Y-m-d\TH:i:s\Z', $start),
+        'end_time'         => gmdate('Y-m-d\TH:i:s\Z'),
+        'duration_seconds' => time() - $start,
+        'status'           => 'ok',
+        'databases'        => (object)$manifest,
+        'globals'          => ['file' => 'globals.sql', 'size_bytes' => filesize("{$path}/globals.sql")],
+      ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+      if(file_put_contents("{$path}/manifest.json", $json."\n") === false) throw new RuntimeException("Cannot write {$path}/manifest.json");
+    }
+  }
+
+  /** Dumps the databases of one cluster, up to -j at the same time. Returns their manifest entries. */
+  private function dump_databases(array $databases, string $path, array $connect, string $cName, string $clustertemp): array {
+    $manifest = [];
+    $compress = match(true) {
+      $this->settings['compression'] === ''          => [],
+      ctype_digit($this->settings['compression'])    => ['-Z', $this->settings['compression']],
+      default                                        => ["--compress={$this->settings['compression']}"],
+    };
+
+    $this->run_pool($databases, (int)$this->settings['parallel_jobs'],
+      function(array $db) use ($connect, $cName, $clustertemp, $compress): array {
+        $this->log("Starting backup Database: {$db['name']} (raw size: {$this->format_bytes($db['raw_size'])})", 0, $cName);
+        // As a quoted connection string, a name like "-x" or "host=..." stays a name.
+        $conninfo = "dbname='".addcslashes($db['name'], "\\'")."'";
+        return $this->start_process([...$this->as_postgres, 'pg_dump', '-c', ...$connect, ...$compress,
+          '-F', $this->settings['format'], '-f', "{$clustertemp}/{$db['name']}.cus", '-d', $conninfo]);
+      },
+      function(array $db, int $ret, array $process) use ($path, $cName, $clustertemp, &$manifest): void {
+        $this->log_messages($process['err'], $cName);
+        if($ret !== 0) throw new RuntimeException("Error dumping database {$db['name']}");
+        $file = "{$db['name']}.cus";
+        $this->move_file("{$clustertemp}/{$file}", "{$path}/{$file}");
+        $manifest[$db['name']] = [
+          'raw_size_bytes'    => $db['raw_size'],
+          'backup_file'       => $file,
+          'backup_size_bytes' => filesize("{$path}/{$file}"),
+          'status'            => 'ok',
+        ];
+      }
+    );
+    return $manifest;
+  }
+
+  private function backupall(): void {
+    if(!is_dir($this->settings['tempdir']) || !chdir($this->settings['tempdir'])) {
+      throw new RuntimeException("Cannot use tempdir {$this->settings['tempdir']}, does it exist?");
+    }
+    $this->lock();
+    $this->ping('start');
+    if($this->is_dry_run()) $this->log('Running in DRY-RUN mode — no actual dumps or deletions will be performed.');
+    $this->check_disk_space();
+
+    $clusters = [];
+    foreach($this->clusters() as $c) {
+      $name = "{$c['version']}/{$c['cluster']}";
+      if((int)$c['running'] !== 1) {
         $this->log("Cluster: {$c['cluster']} not running!", self::DEBUG_LOG);
+        continue;
       }
+      // Two globs may find the same data directory. Two different clusters would be written to the same place.
+      if(isset($clusters[$name]) && $clusters[$name] !== $c) {
+        throw new RuntimeException("Two running clusters are named {$name} (ports {$clusters[$name]['port']} and {$c['port']}), exclude one with pgdata_globs");
+      }
+      $clusters[$name] = $c;
     }
+    if(!$clusters) throw new RuntimeException('No running cluster found');
 
-    $cJobs = max(1, (int)$this->settings['parallel_clusters']);
-    if($cJobs <= 1 || count($clustersToRun) <= 1 || $this->settings['dry_run']) {
-      foreach($clustersToRun as $c) {
-        $this->backup($c, $date);
-      }
+    $date = date('Ymd');
+    if($this->settings['parallel_clusters'] === '1' || count($clusters) <= 1 || $this->is_dry_run()) {
+      foreach($clusters as $c) $this->backup($c, $date);
     }
     else {
-      $queue = $clustersToRun;
-      $active = [];
-      $failed = null;
-      $scriptPath = realpath(__FILE__);
-
-      while(($queue && !$failed) || $active) {
-        while($queue && !$failed && count($active) < $cJobs) {
-          $c = array_shift($queue);
-          $clusterJson = escapeshellarg(json_encode($c));
-          $cmd = escapeshellarg(PHP_BINARY) . " " . escapeshellarg($scriptPath) . " --internal-backup-cluster={$clusterJson} --internal-date={$date}";
-          if(!empty($this->ini_file)) {
-            $cmd .= " -i " . escapeshellarg($this->ini_file);
-          }
-          $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-          if($proc === false) { $failed = "Failed to launch worker for cluster {$c['cluster']}"; break; }
-          stream_set_blocking($pipes[1], false);
-          stream_set_blocking($pipes[2], false);
-          $active[] = ['cluster' => $c, 'proc' => $proc, 'pipes' => $pipes, 'out' => ''];
+      $this->run_pool($clusters, (int)$this->settings['parallel_clusters'],
+        fn(array $c): array => $this->start_process([PHP_BINARY, __FILE__, '--internal-worker'],
+          json_encode(['settings' => $this->settings, 'cluster' => $c, 'date' => $date], JSON_THROW_ON_ERROR)),
+        function(array $c, int $ret, array $process): void {
+          if($process['out'] !== '') array_push($this->log, ...explode(PHP_EOL, rtrim($process['out'])));
+          $this->log_messages($process['err'], $c['cluster']);
+          if($ret !== 0) throw new RuntimeException("Error backing up cluster {$c['version']}_{$c['cluster']}");
         }
-
-        foreach($active as $idx => &$job) {
-          $job['out'] .= stream_get_contents($job['pipes'][1]);
-          $job['out'] .= stream_get_contents($job['pipes'][2]);
-          if(!proc_get_status($job['proc'])['running']) {
-            fclose($job['pipes'][1]);
-            fclose($job['pipes'][2]);
-            $ret = proc_close($job['proc']);
-            if($ret !== 0) {
-              $failed = "Error backing up cluster {$job['cluster']['cluster']}: {$job['out']}";
-            }
-            unset($active[$idx]);
-          }
-        }
-        unset($job);
-        $active = array_values($active);
-        if($active) usleep(50000);
-      }
-
-      if($failed) throw new Exception($failed);
+      );
     }
-
-    $this->delete_empty_dates();
-    $this->unlock();
     $this->ping();
-    $this->mail();
+    $this->mail('🟢 OK');
   }
 
-  static public function run() {
-    $conf = static::args();
-    if(isset($conf['internal-backup-cluster']) && isset($conf['internal-date'])) {
-      $c = json_decode($conf['internal-backup-cluster'], true);
-      $date = (string)$conf['internal-date'];
-      $pg = new static($conf);
-      chdir($pg->settings['tempdir']);
-      $pg->backup($c, $date);
-      exit(0);
+  private function prepare(): void {
+    $this->make_dir($this->settings['logdir']);
+    $this->logfile = "{$this->settings['logdir']}/pg_backupcluster.log";
+    // Dumps are written by postgres and then moved, which only root and postgres itself can do.
+    $user = $this->exec(['id', '-un'])[0];
+    if($user === 'postgres') return;
+    $this->as_postgres = ['sudo', '-u', 'postgres'];
+    if($user !== 'root' && !$this->is_dry_run()) throw new RuntimeException('Run this script as root or as user postgres');
+  }
+
+  // ---------- entry points ----------
+
+  /** Background process that backs up one cluster (-C); its job arrives on stdin. */
+  private static function run_worker(): int {
+    $job = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
+    $pg = new self($job['settings']);
+    $pg->is_worker = true;
+    try {
+      $pg->prepare();
+      $pg->backup($job['cluster'], $job['date']);
+      return 0;
     }
-    else if(isset($conf['ini-show'])) {
-      echo (new static($conf))->ini_get_settings();
+    catch(Throwable $e) {
+      $pg->log("FATAL: {$e->getMessage()}");
+      return 1;
     }
-    else if(isset($conf['ini-write'])) {
-      (new static($conf))->ini_write();
-      echo "ini file written to location of this script";
+  }
+
+  private function run_backup(): int {
+    try {
+      $invalid = $this->invalid_setting();
+      if($invalid !== null) throw new RuntimeException("Invalid setting: {$invalid}");
+      $this->prepare();
+      $this->backupall();
+      return 0;
     }
-    else {
-      $pg = null;
-      try {
-        $pg = new static($conf);
-        $pg->backupall();
+    catch(Throwable $e) {
+      $this->log("FATAL: {$e->getMessage()}");
+      fwrite(STDERR, "FATAL: {$e->getMessage()}".PHP_EOL);
+      $this->ping('fail', $e->getMessage());
+      $this->mail('🟥 failed');
+      return 1;
+    }
+  }
+
+  public static function run(array $args): int {
+    umask(0077);
+    if($args === ['--internal-worker']) return self::run_worker();
+    try {
+      [$action, $cli] = self::parse_args($args);
+      $ini_file = $cli['ini_file'] ?? __DIR__.'/pg_clusterbackup.ini';
+      if(isset($cli['ini_file']) && $action !== '--ini-write' && !is_file($ini_file)) {
+        throw new InvalidArgumentException("ini file not found: {$ini_file}");
       }
-      catch (Exception $e){
-        if($pg) {
-          $pg->log("FATAL: {$e->getMessage()}");
-          $pg->ping('fail', $e->getMessage());
-          $pg->mail('🟥 failed');
-        }
-        else {
-          fwrite(STDERR, "FATAL: {$e->getMessage()}".PHP_EOL);
-        }
+      unset($cli['ini_file']);
+      $pg = new self(self::read_settings($ini_file, $cli));
+      if($action === '--ini-write' && ($invalid = $pg->invalid_setting()) !== null) throw new InvalidArgumentException($invalid);
+    }
+    catch(InvalidArgumentException $e) {
+      fwrite(STDERR, "pg_clusterbackup: {$e->getMessage()} (see --help)".PHP_EOL);
+      return 2;
+    }
+    switch($action) {
+      case '--help':
+        $pg->help($ini_file);
+        return 0;
+      case '--ini-show':
+        echo $pg->render_ini();
+        return 0;
+      case '--ini-write':
+        if(file_put_contents($ini_file, $pg->render_ini()) === false) return 1;
+        echo "ini file written to {$ini_file}", PHP_EOL;
+        return 0;
+      default:
+        return $pg->run_backup();
+    }
+  }
+
+  /** @return array{string, array<string, string>} action and settings */
+  private static function parse_args(array $args): array {
+    $action = '';
+    $cli    = [];
+    while($args) {
+      $opt = array_shift($args);
+      $value = null;
+      if(preg_match('/^(--[a-z-]+|-[A-Za-z])=(.*)$/Ds', $opt, $m)) [, $opt, $value] = $m;
+      if(in_array($opt, ['--help', '--ini-write', '--ini-show'], true)) {
+        $action = $opt;
+      }
+      elseif($opt === '-N' || $opt === '--dry-run') {
+        $cli['dry_run'] = '1';
+      }
+      else {
+        $key = self::OPTIONS[$opt] ?? throw new InvalidArgumentException("unknown option: {$opt}");
+        $cli[$key] = $value ?? array_shift($args) ?? throw new InvalidArgumentException("option {$opt} needs a value");
       }
     }
+    return [$action, $cli];
   }
 
-  static private function args() {
-    $args = getopt('i::h:D:T:L:F:d:n:j:C:Z:N', [
-      'help',
-      'ini-write',
-      'ini-show',
-      'email:',
-      'compress:',
-      'exclude:',
-      'include:',
-      'ping-url:',
-      'dry-run',
-      'internal-backup-cluster:',
-      'internal-date:'
-    ]);
-    return $args;
-  }
+  private function help(string $ini_file): void {
+    $version = self::VERSION;
+    echo <<<TXT
+      pg_clusterbackup {$version}
+      ----------------------------------------------------------------------------------------------
+      Backup all PostgreSQL Databases from all running Clusters.
 
-  public function help($is_help) {
-    if($is_help) {
-      $version = self::VERSION;
-      echo <<<TXT
-        pg_clusterbackup {$version}
-        ----------------------------------------------------------------------------------------------
-        Backup all PostgreSQL Databases from all running Clusters.
+      Author: Frank Glück (https://dozent.net)
+      Create pg_clusterbackup.ini with settings to override defaults
+      You can combine --ini-write with other options to generate an ini file with those values
 
-        Author: Frank Glück (https://dozent.net)
-        Create pg_clusterbackup.ini with settings for override defaults
-        You can combine --ini-write with some other parameters to generate ini-file with given values
+      --help         shows this page
+      --ini-write    write ini file with current settings [{$ini_file}]
+      --ini-show     shows ini file with current settings
+      --email        recipient for log
+      --exclude      comma-separated glob patterns of databases to exclude
+      --include      comma-separated glob patterns of databases to include
+      --ping-url     healthcheck ping URL (start/fail/ok)
+      --compress, -Z compression spec/level for pg_dump (e.g. 6 or zstd:3)
+      --dry-run, -N  simulate run without dumping or deleting files
 
-        --help         shows this page
-        --ini-write    write ini-file with current settings [{$this->ini_file}]
-        --ini-show     shows ini-file with current settings
-        --email        recipient for log
-        --exclude      comma-separated glob patterns of databases to exclude
-        --include      comma-separated glob patterns of databases to include
-        --ping-url     healthcheck ping URL (start/fail/ok)
-        --compress     compression spec/level for pg_dump (e.g. 6 or zstd:3)
-        --dry-run, -N  simulate run without dumping or deleting files
+      -i      path and filename for ini file
+      -h      hostname (default is system hostname)
+      -d      debug level 0=off, 1=log (default), 2=terse, 3=verbose
 
-        -i      path and filename for ini-file
-        -h      hostname (default is system hostname())
-        -d      debug level 0=off, 1=log (default), 2=terse, 3=verbose
+      Folders
+      -D     backup dir
+      -T     temp dir     [{$this->settings['tempdir']}]
+      -L     log dir      [{$this->settings['logdir']}] (default: backup dir)
 
-        Folders
-        -D     backup dir
-        -T     temp dir     [{$this->settings['tempdir']}]
-        -L     log_dir      [{$this->settings['logdir']}] (default: backup dir)
+      Backup settings
+      -F     dump format (c|t|p)
+      -n     max number of backup generations to keep
+      -j     max concurrent pg_dump processes per cluster (default 1)
+      -C     max concurrent cluster backups (default 1)
 
-        Backup-Settings
-        -F     Dump-Format (c|t|p)
-        -n     max number of backup generations to keep
-        -j     max concurrent pg_dump processes per cluster (default 1)
-        -C     max concurrent cluster backups (default 1)
-        -Z     compression level/spec for pg_dump
-        -N     dry-run simulation mode
-
-        TXT;
-      die();
-    }
+      TXT;
   }
 }
 
@@ -728,4 +677,4 @@ function pg_clusterbackup_system_timezone(): void {
 }
 
 pg_clusterbackup_system_timezone();
-pg_clusterbackup::run();
+exit(pg_clusterbackup::run(array_slice($argv, 1)));

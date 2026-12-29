@@ -7,6 +7,9 @@ scanning data directories directly, whichever applies; dumps each database indiv
 single databases can be restored without touching the rest), dumps globals separately, rotates
 old generations, and mails you the result.
 
+Not included: the maintenance database `postgres` and template databases. If you keep your own tables in
+`postgres`, back it up separately.
+
 Available as **PHP** (`php/`), **Bash** (`bash/`), and **PowerShell** (`powershell/`)
 implementations, kept behaviorally identical per [SPEC.md](SPEC.md).
 
@@ -25,14 +28,15 @@ clusters are picked up automatically on the next run.
 - Debian/Ubuntu with `postgresql-common` (provides `pg_lsclusters`), RHEL/CentOS/Rocky/Alma with
   PostgreSQL from the distro package or a PGDG `postgresqlNN-server` package, or Windows with
   PostgreSQL installed as a service (EDB installer, Chocolatey, ...)
-- PHP CLI (for `php/`), Bash 4+ with `flock`, `mail`/`mailx`, and — only when `pg_lsclusters` is
-  present — `jq` (for `bash/`), or PowerShell 5.1+/7+ (for `powershell/`)
-- Linux: passwordless `sudo -u postgres` for the user running this script (typically root via
-  cron). Windows: no `sudo` equivalent — configure `pg_hba.conf`/credentials so the running user
+- PHP CLI 8.0+ (for `php/`), Bash 4.4+ with `flock`, `curl` for `ping_url`, and — only when
+  `pg_lsclusters` is present — `jq` (for `bash/`), or PowerShell 5.1+/7+ (for `powershell/`)
+- Linux: an MTA that provides `/usr/sbin/sendmail` (postfix, exim, msmtp-mta, ...) to send mail
+- Linux: run it as root (typically via cron, needs `sudo`) or as the system user `postgres`. Windows: no `sudo` equivalent — configure `pg_hba.conf`/credentials so the running user
   can connect as the `postgres` role via `localhost`.
 - Windows only: an `smtp_server` ini setting to send mail (there's no local MTA to fall back to)
-- Enough free space on the backup destination; `tempdir` and `backupdir` may be on different
-  filesystems, the script handles the fallback
+- Enough free space on the backup destination and in `tempdir` (often a RAM disk if it is `/tmp`; use
+  e.g. `/var/tmp` for large databases); both may be on different filesystems. On Linux `tempdir` must
+  exist and be accessible for `postgres`, so don't put it below the backup directory
 
 On RHEL-family hosts without `pg_lsclusters`, and on Windows for non-service/portable installs,
 data directories are found via the `pgdata_globs` setting (Linux default: `/var/lib/pgsql/data`,
@@ -42,21 +46,26 @@ platform.
 
 ## Install
 
+Using 1.8.1 or older? Without an `email` setting, these versions mail their log (host name, database
+names) to the author. Please update or set `email`. If you
+created your ini file with `--ini-write`, check it for `email = "monitor@ibou.net"`: that entry stays active
+after an update.
+
 Just want the script, no repo clutter? Download the single file, pinned to a release tag —
 pick PHP, Bash, or PowerShell:
 
 ```sh
-curl -O https://raw.githubusercontent.com/glueck-it/pg-clusterbackup/v1.8.1/php/pg_clusterbackup.php
+curl -O https://raw.githubusercontent.com/glueck-it/pg-clusterbackup/v1.9.0/php/pg_clusterbackup.php
 chmod +x pg_clusterbackup.php
 ```
 
 ```sh
-curl -O https://raw.githubusercontent.com/glueck-it/pg-clusterbackup/v1.8.1/bash/pg_clusterbackup.sh
+curl -O https://raw.githubusercontent.com/glueck-it/pg-clusterbackup/v1.9.0/bash/pg_clusterbackup.sh
 chmod +x pg_clusterbackup.sh
 ```
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/glueck-it/pg-clusterbackup/v1.8.1/powershell/pg_clusterbackup.ps1 -OutFile pg_clusterbackup.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/glueck-it/pg-clusterbackup/v1.9.0/powershell/pg_clusterbackup.ps1 -OutFile pg_clusterbackup.ps1
 ```
 
 Or clone the full repo (includes examples, SPEC.md, CHANGELOG.md):
@@ -107,20 +116,20 @@ An example ini file is in [examples/pg_clusterbackup.ini.example](examples/pg_cl
 | Short | Long          | Meaning                                              | Default                    |
 |-------|---------------|-------------------------------------------------------|-----------------------------|
 | `-i`  |               | path to ini file                                      | `<script-dir>/pg_clusterbackup.ini` |
-| `-h`  |               | hostname used in mail subject/paths                   | system hostname             |
+| `-h`  |               | hostname used in mail subject and manifest            | system hostname             |
 | `-D`  |               | backup root directory                                 | `/data/backup/postgresql`   |
 | `-T`  |               | temp directory for in-progress dumps                  | `/tmp`                      |
 | `-L`  |               | log directory                                         | same as `-D`                |
 | `-F`  |               | `pg_dump` format: `c` (custom), `t` (tar), `p` (plain) | `c`                          |
 | `-d`  |               | debug level: `0` off, `1` log, `2` terse, `3` verbose | `1`                          |
-| `-n`  |               | number of daily generations to keep                   | `7`                          |
+| `-n`  |               | number of complete daily generations to keep          | `7`                          |
 | `-j`  |               | max concurrent `pg_dump` processes per cluster        | `1`                          |
 | `-C`  |               | max concurrent cluster backups                        | `1`                          |
 | `-Z`  | `--compress`  | compression level / spec for `pg_dump` (e.g. `6`, `zstd:3`) | pg_dump default         |
 | `-N`  | `--dry-run`   | simulate run without dumping or deleting files        | off                          |
-|       | `--exclude`   | comma-separated glob list of databases to skip        | none                         |
-|       | `--include`   | comma-separated glob list of databases to include     | none                         |
-|       | `--ping-url`  | healthcheck URL (sends `/start`, `/fail`, and OK)     | none                         |
+|       | `--exclude`   | comma-separated glob list of databases to skip (case-sensitive) | none                         |
+|       | `--include`   | comma-separated glob list of databases to include (case-sensitive) | none                         |
+|       | `--ping-url`  | healthcheck URL (sends `/start`, `/fail` with the error message, and OK) | none                         |
 |       | `--email`     | mail recipient for the run log                        | none                         |
 |       | `--ini-write` | persist current settings (incl. any flags above) to the ini file | |
 |       | `--ini-show`  | print current effective settings in ini format        |                              |
@@ -159,12 +168,25 @@ pg_restore -h <socketdir> -p <port> -d <database> <backupdir>/<date>/<version>/<
 
 - Exclusive lock file (or lock-file-equivalent handle on Windows) — an overlapping scheduled run
   refuses to start instead of corrupting temp files
-- Old generations are deleted only *after* a successful run, never before
-- No raw values are interpolated into a shell string (escaped in PHP, passed as separate
-  argv/argument entries in Bash and PowerShell) — all three avoid the classic shell-injection
-  footgun
+- Old generations of a cluster are deleted only *after* the backup of that cluster has succeeded; what
+  failed runs left behind doesn't count as a generation, and directories not named `YYYYMMDD` are left
+  alone
+- A failed backup ends with exit code 1 and, if configured, one mail and one failure ping; log and mail
+  contain the message of `pg_dump`. After the first error no further databases or clusters are started.
+  A run that finds no running cluster is a failure as well
+- Programs are started with an argument list, not through a shell command line, and a database name like
+  `-x` is not read as an option
 - Temp-to-backup moves work across filesystem/drive boundaries
-- Restrictive `umask` while dumping on Linux, so temp files aren't briefly world-readable
+- On Linux, dumps are written with a restrictive `umask` into a subdirectory of `tempdir` that is created
+  anew for each cluster and accessible only to `postgres` and root
+
+On Windows the backup and the temp directory inherit the permissions of their parent. Both hold the dumps
+and `globals.sql` with password hashes, so restrict access to them.
+
+## Tests
+
+`tests/run-linux.sh` (Docker) and `tests/run-windows.ps1` run all three ports against real, throw-away
+PostgreSQL clusters.
 
 ## Related Tools
 
@@ -177,9 +199,9 @@ MIT — see [LICENSE](LICENSE).
 
 > [!WARNING]
 > **Important: Backups & Restore Verification / Disclaimer**  
-> A backup is only a real backup once the restore has been successfully verified. Always perform regular, independent test restores on a separate staging or test system. This software is provided free of charge under the MIT License ("as is"). The author accepts no liability for data loss, incomplete backups, or downtime.  
+> A backup is only a real backup once the restore has been successfully verified. Always perform regular, independent test restores on a separate staging or test system. This software is provided free of charge under the MIT License ("as is"). The author accepts no liability for data loss, incomplete backups, or downtime. Liability for intent and gross negligence, for injury to life, body or health, and under mandatory product liability law remains unaffected.  
 > 
-> *Wichtiger Hinweis zu Backups & Restore-Tests: Ein Backup ist erst dann ein Backup, wenn die Rücksicherung erfolgreich getestet wurde. Führen Sie in regelmäßigen Abständen eigenverantwortliche Test-Restores auf einem separaten Staging- oder Testsystem durch. Die Software wird unentgeltlich unter MIT-Lizenz („as is“) bereitgestellt. Der Autor übernimmt keine Haftung für Datenverluste, unvollständige Sicherungen oder Ausfallzeiten.*
+> *Wichtiger Hinweis zu Backups & Restore-Tests: Ein Backup ist erst dann ein Backup, wenn die Rücksicherung erfolgreich getestet wurde. Führen Sie in regelmäßigen Abständen eigenverantwortliche Test-Restores auf einem separaten Staging- oder Testsystem durch. Die Software wird unentgeltlich unter MIT-Lizenz („as is“) bereitgestellt. Der Autor übernimmt keine Haftung für Datenverluste, unvollständige Sicherungen oder Ausfallzeiten. Die Haftung für Vorsatz und grobe Fahrlässigkeit, für Schäden aus der Verletzung von Leben, Körper oder Gesundheit sowie nach zwingendem Produkthaftungsrecht bleibt unberührt.*
 
 ## About the author
 

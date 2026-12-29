@@ -1,6 +1,6 @@
 hostname             = "db01.example.com"
 backupdir            = "/data/backup/postgresql"
-tempdir              = "/data/backup/postgresql/.tmp"
+tempdir              = "/var/tmp"
 email                = "monitor@example.com"
 maxkeep              = "14"
 format               = "c"

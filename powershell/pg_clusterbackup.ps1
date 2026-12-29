@@ -1,11 +1,12 @@
-<#
+﻿<#
 .SYNOPSIS
-    pg_clusterbackup 1.8.1 (PowerShell port)
+    pg_clusterbackup 1.9.0 (PowerShell port)
 
 .DESCRIPTION
     Backs up every database of every running PostgreSQL instance on the host into separate
     files. Don't edit the defaults here -- create an ini file instead.
     Full behavior contract: see SPEC.md ("Cluster / instance discovery", strategy 3).
+    Changes: see CHANGELOG.md.
 
     Windows has no pg_lsclusters equivalent. Every PostgreSQL install (EDB installer,
     Chocolatey, etc.) registers itself as its own named Windows service running pg_ctl.exe,
@@ -16,10 +17,13 @@
     (backup dir) and -d (debug level) as distinct flags like the PHP/Bash ports do. -D still
     works here (alias for -BackupDir); debug level moved to -DebugLevel / alias -dl.
 
+    This file is saved as UTF-8 with BOM: Windows PowerShell 5.1 would misread it otherwise.
+
 .EXAMPLE
     ./pg_clusterbackup.ps1 -IniWrite
     ./pg_clusterbackup.ps1 -D C:\Backup\PostgreSQL -Email mail@to.me
 #>
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Alias('i')][string]$IniFile,
     [Alias('h')][string]$Hostname,
@@ -36,619 +40,519 @@ param(
     [string]$ExcludeDatabases,
     [string]$IncludeDatabases,
     [string]$PingUrl,
-    [string]$InternalBackupCluster,
-    [string]$InternalDate,
     [string]$Email,
+    [string]$InternalJob,
     [switch]$Help,
     [switch]$IniWrite,
     [switch]$IniShow
 )
 
 Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
-$Version = '1.8.1'
-$Bound   = $PSBoundParameters
+$Version = '1.9.0'
 
 $DEBUG_LOG     = 1
 $DEBUG_TERSE   = 2
 $DEBUG_VERBOSE = 3
 
-$Settings           = [ordered]@{}
+$Settings = [ordered]@{
+    hostname          = $env:COMPUTERNAME
+    backupdir         = 'C:\Backup\PostgreSQL'
+    tempdir           = $env:TEMP
+    logdir            = ''
+    email             = ''
+    smtp_server       = ''
+    maxkeep           = '7'
+    format            = 'c'
+    debug_level       = '1'
+    parallel_jobs     = '1'
+    parallel_clusters = '1'
+    compression       = ''
+    exclude_databases = ''
+    include_databases = ''
+    ping_url          = ''
+    min_free_space_gb = '0'
+    dry_run           = '0'
+}
+
+# parameter => setting
+$ParameterSettings = @{
+    Hostname = 'hostname'; BackupDir = 'backupdir'; TempDir = 'tempdir'; LogDir = 'logdir'; Email = 'email'
+    MaxKeep = 'maxkeep'; Format = 'format'; DebugLevel = 'debug_level'; Jobs = 'parallel_jobs'
+    ParallelClusters = 'parallel_clusters'; Compression = 'compression'; PingUrl = 'ping_url'
+    ExcludeDatabases = 'exclude_databases'; IncludeDatabases = 'include_databases'
+}
+
 $script:PgDataGlobs = @()
 $script:LogLines    = New-Object System.Collections.Generic.List[string]
 $script:LockStream  = $null
 $script:LogFile     = $null
+$script:WorkerLog   = $null   # set inside a background process that backs up one cluster (-C)
+$script:RunDir      = $null   # private scratch directory of this run (output of child processes)
 
 # ---------- ini file ----------
 
 function Import-Ini {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return }
     foreach ($line in Get-Content -LiteralPath $Path) {
-        if ($line -match '^([A-Za-z0-9_]+)(\[\])?\s*=\s*"(.*)"\s*$') {
-            $key = $Matches[1]; $isArray = $Matches[2]; $val = $Matches[3]
-            if ($isArray) {
-                if ($key -eq 'pgdata_globs') { $script:PgDataGlobs += $val }
-            }
-            else {
-                $Settings[$key] = $val
-            }
-        }
+        if ($line -notmatch '^\s*([A-Za-z0-9_]+)(\[\])?\s*=\s*(.*?)\s*$') { continue }
+        $key = $Matches[1]; $value = $Matches[3]
+        # Quotes are optional, a comment starting with ; may follow.
+        $value = if ($value -match '^"([^"]*)"\s*(;.*)?$') { $Matches[1] } else { ($value -replace ';.*$').TrimEnd() }
+        if ($key -eq 'pgdata_globs') { $script:PgDataGlobs += $value }
+        else { $Settings[$key] = $value }
     }
 }
 
 function Format-Ini {
-    $lines = @()
     foreach ($key in $Settings.Keys) {
-        if ($key -eq 'dry_run') { continue }
-        $lines += ('{0,-20} = "{1}"' -f $key, $Settings[$key])
+        if ($key -ne 'dry_run') { '{0,-20} = "{1}"' -f $key, $Settings[$key] }
     }
-    foreach ($g in $script:PgDataGlobs) {
-        $lines += ('{0,-20} = "{1}"' -f 'pgdata_globs[]', $g)
+    foreach ($glob in $script:PgDataGlobs) { '{0,-20} = "{1}"' -f 'pgdata_globs[]', $glob }
+}
+
+# Returns a message for the first invalid setting, if there is one.
+function Get-InvalidSetting {
+    foreach ($key in 'maxkeep', 'parallel_jobs', 'parallel_clusters') {
+        if ($Settings[$key] -notmatch '^[1-9][0-9]{0,8}$') { return "$key must be a number from 1: $($Settings[$key])" }
     }
-    return ($lines -join "`n") + "`n"
+    foreach ($key in 'debug_level', 'min_free_space_gb') {
+        if ($Settings[$key] -notmatch '^(0|[1-9][0-9]{0,8})$') { return "$key must be a number from 0: $($Settings[$key])" }
+    }
+    foreach ($key in 'backupdir', 'tempdir', 'logdir') {
+        if ($Settings[$key] -notmatch '^([A-Za-z]:[\\/]|\\\\)') { return "$key must be an absolute path: $($Settings[$key])" }
+    }
+    if ($Settings['dry_run'] -notin '0', '1') { return "dry_run must be 0 or 1: $($Settings['dry_run'])" }
+    if ($Settings['format'] -cnotmatch '^[ctp]$') { return "format must be c, t or p: $($Settings['format'])" }
 }
 
 # ---------- logging / lock / helpers ----------
 
+function Test-DryRun { $Settings['dry_run'] -eq '1' }
+
+# Write-Host, not Write-Output: output would become part of the return value of the calling function.
+function Add-LogLine {
+    param([string]$Line)
+    $script:LogLines.Add($Line)
+    if ($script:WorkerLog) {
+        # The main process adds these lines to the log, so two workers never write to it at the same time.
+        Add-Content -LiteralPath $script:WorkerLog -Value $Line -Encoding UTF8
+        return
+    }
+    Write-Host $Line
+    if ($script:LogFile -and -not (Test-DryRun)) {
+        # A locked or full log file must stop neither the backup nor the failure report.
+        try { Add-Content -LiteralPath $script:LogFile -Value $Line -Encoding UTF8 }
+        catch { Write-Host "Cannot write to the log file: $($_.Exception.Message)" }
+    }
+}
+
 function Write-Log {
     param([string]$Text, [int]$Level = 0, [string]$Cluster = '')
-    $debugLevel = [int]($Settings['debug_level'])
-    if ($debugLevel -ge $Level) {
-        $prefix = ''
-        if ($Settings['dry_run'] -eq '1') { $prefix = '[DRY-RUN] ' }
-        if (-not [string]::IsNullOrEmpty($Cluster)) { $prefix += "[$Cluster] " }
-        $line = "{0} {1}{2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $prefix, $Text
-        $script:LogLines.Add($line)
-        Write-Output $line
-        if ($Settings['dry_run'] -ne '1' -and $script:LogFile) {
-            Add-Content -LiteralPath $script:LogFile -Value $line
-        }
-    }
+    if ([int]$Settings['debug_level'] -lt $Level) { return }
+    $prefix = if (Test-DryRun) { '[DRY-RUN] ' } else { '' }
+    if ($Cluster) { $prefix += "[$Cluster] " }
+    Add-LogLine ('{0} {1}{2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $prefix, $Text)
 }
 
 function New-BackupDir {
     param([string]$Path)
-    if ($Settings['dry_run'] -eq '1') { return }
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -ItemType Directory -Path $Path -Force | Out-Null
-    }
+    if (-not (Test-DryRun)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
 }
 
 function Send-PingWebhook {
-    param([string]$Endpoint = '', [string]$Msg = '')
-    $url = $Settings['ping_url']
-    if ([string]::IsNullOrEmpty($url)) { return }
-    $url = $url.TrimEnd('/')
-    if ($Endpoint) { $url += '/' + $Endpoint.TrimStart('/') }
-
-    try {
-        if ($Msg) {
-            Invoke-RestMethod -Uri $url -Method Post -Body $Msg -ContentType 'text/plain' -TimeoutSec 10 -ErrorAction SilentlyContinue | Out-Null
-        }
-        else {
-            Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 10 -ErrorAction SilentlyContinue | Out-Null
-        }
-    }
-    catch {
-        # ignore network errors for pings
-    }
+    param([string]$Endpoint = '', [string]$Message = '')
+    if (-not $Settings['ping_url'] -or (Test-DryRun)) { return }
+    $request = @{ Uri = $Settings['ping_url'].TrimEnd('/'); Method = 'Get'; TimeoutSec = 10; UseBasicParsing = $true }
+    if ($Endpoint) { $request.Uri += "/$Endpoint" }
+    if ($Message) { $request += @{ Body = $Message; ContentType = 'text/plain; charset=utf-8' }; $request.Method = 'Post' }
+    try { Invoke-RestMethod @request | Out-Null }
+    catch { Write-Log "Ping $(if ($Endpoint) { $Endpoint } else { 'success' }) failed: $($_.Exception.Message)" }
 }
 
 function Format-Bytes {
-    param([int64]$Bytes)
-    if ($Bytes -lt 1024) { return "$Bytes B" }
-    elseif ($Bytes -lt 1MB) { return "{0:N2} KB" -f ($Bytes / 1KB) }
-    elseif ($Bytes -lt 1GB) { return "{0:N2} MB" -f ($Bytes / 1MB) }
-    else { return "{0:N2} GB" -f ($Bytes / 1GB) }
+    param([double]$Bytes)
+    $units = 'B', 'KB', 'MB', 'GB', 'TB'
+    for ($i = 0; $Bytes -ge 1024 -and $i -lt 4; $i++) { $Bytes /= 1024 }
+    return [string]::Format([cultureinfo]::InvariantCulture, '{0:F2} {1}', $Bytes, $units[$i])
 }
 
 function Test-DiskSpace {
-    $minGb = 0
-    if ($Settings.Contains('min_free_space_gb') -and -not [string]::IsNullOrEmpty($Settings['min_free_space_gb'])) {
-        $minGb = [int]($Settings['min_free_space_gb'])
-    }
-    if ($minGb -le 0) { return }
-
-    $minBytes = [int64]$minGb * 1024 * 1024 * 1024
-    foreach ($dirKey in @('backupdir', 'tempdir')) {
-        $path = $Settings[$dirKey]
-        $root = [System.IO.Path]::GetPathRoot($path)
-        if ($root) {
-            $drive = Get-PSDrive ($root.TrimEnd(':\')) -ErrorAction SilentlyContinue
-            if ($drive -and $drive.Free) {
-                Write-Log "Checking free disk space on $dirKey ($root): $(Format-Bytes $drive.Free)" $DEBUG_VERBOSE
-                if ($drive.Free -lt $minBytes) {
-                    Stop-WithError "Insufficient disk space on $dirKey ($root): $(Format-Bytes $drive.Free) free, required: $minGb GB"
-                }
-            }
+    $minGb = [int]$Settings['min_free_space_gb']
+    if ($minGb -eq 0) { return }
+    foreach ($key in 'backupdir', 'tempdir') {
+        $root = [System.IO.Path]::GetPathRoot($Settings[$key])
+        if ($root.StartsWith('\\')) {
+            Write-Log "Free disk space on $key ($root) is not checked: network path"
+            continue
+        }
+        $free = ([System.IO.DriveInfo]$root).AvailableFreeSpace
+        Write-Log "Checking free disk space on $key ($root): $(Format-Bytes $free)" $DEBUG_VERBOSE
+        if ($free -lt $minGb * 1GB) {
+            throw "Insufficient disk space on $key ($root): $(Format-Bytes $free) free, required: $minGb GB"
         }
     }
 }
 
-function Stop-WithError {
-    param([string]$Message)
-    Write-Log "FATAL: $Message"
-    Send-PingWebhook -Endpoint 'fail' -Msg $Message
-    Send-BackupMail '🟥 failed'
-    Exit-Lock
-    exit 1
-}
-
 function Send-BackupMail {
-    param([string]$Status = '🟢 OK')
-    if ($Settings['dry_run'] -eq '1') {
-        $Status = '🟡 DRY-RUN'
-    }
-    if ([string]::IsNullOrEmpty($Settings['email']) -or $script:LogLines.Count -eq 0) { return }
-    if ([string]::IsNullOrEmpty($Settings['smtp_server'])) {
+    param([string]$Status)
+    if (Test-DryRun) { $Status = '🟡 DRY-RUN' }
+    if (-not $Settings['email'] -or $script:LogLines.Count -eq 0) { return }
+    if (-not $Settings['smtp_server']) {
         Write-Log 'Mail not sent: no smtp_server configured (Windows has no local MTA)' $DEBUG_LOG
         return
     }
-    $subject = "{0} {1} PG Backup Log" -f $Status, $Settings['hostname']
-    $body = $script:LogLines -join "`r`n"
     try {
         Send-MailMessage -To $Settings['email'] -From "root@$($Settings['hostname'])" `
-            -Subject $subject -Body $body -SmtpServer $Settings['smtp_server'] `
-            -Encoding ([System.Text.Encoding]::UTF8) -ErrorAction Stop
+            -Subject "$Status $($Settings['hostname']) PG Backup Log" -Body ($script:LogLines -join "`r`n") `
+            -SmtpServer $Settings['smtp_server'] -Encoding ([System.Text.Encoding]::UTF8) -WarningAction SilentlyContinue
+    }
+    catch { Write-Log "Mail could not be sent: $($_.Exception.Message)" }
+}
+
+# Moves a dump to its final place. Across drives this is a copy: under its own name first, so that a full
+# disk cannot destroy a good dump of the same day.
+function Move-Dump {
+    param([string]$From, [string]$To)
+    try {
+        Move-Item -LiteralPath $From -Destination "$To.part" -Force
+        Move-Item -LiteralPath "$To.part" -Destination $To -Force
     }
     catch {
-        Write-Log "Failed to send mail: $($_.Exception.Message)"
+        $reason = $_.Exception.Message
+        Remove-Item -LiteralPath "$To.part" -Force -ErrorAction SilentlyContinue
+        throw "Failed to move $From to ${To}: $reason"
     }
 }
 
 function Enter-Lock {
-    if ($Settings['dry_run'] -eq '1') { return }
+    if (Test-DryRun) { return }
     $lockPath = Join-Path $Settings['tempdir'] 'pg_clusterbackup.lock'
-    try {
-        $script:LockStream = [System.IO.File]::Open(
-            $lockPath, [System.IO.FileMode]::OpenOrCreate,
-            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    }
-    catch {
-        Stop-WithError "Another backup run seems to be in progress (lock: $lockPath)"
-    }
+    try { $script:LockStream = [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw "Another backup run seems to be in progress (lock: $lockPath)" }
 }
 
-function Exit-Lock {
-    if ($script:LockStream) {
-        $script:LockStream.Dispose()
-        $script:LockStream = $null
-    }
+# ---------- processes ----------
+
+# Quotes one argument the way Windows programs parse their command line. Start-Process joins an
+# argument list with spaces without quoting anything.
+function ConvertTo-Argument {
+    param([string]$Value)
+    '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Move-BackupFile {
-    param([string]$From, [string]$To)
-    if ($Settings['dry_run'] -eq '1') { return }
-    try {
-        Move-Item -LiteralPath $From -Destination $To -Force -ErrorAction Stop
+# Starts a program in the background, its output goes to files.
+function Start-Tool {
+    param([string]$FilePath, [string[]]$Arguments)
+    $output = Join-Path $script:RunDir ([Guid]::NewGuid().ToString('N'))
+    $process = Start-Process -FilePath $FilePath -ArgumentList (($Arguments | ForEach-Object { ConvertTo-Argument $_ }) -join ' ') `
+        -PassThru -WindowStyle Hidden -RedirectStandardOutput "$output.out" -RedirectStandardError "$output.err"
+    # Without a cached handle, Windows PowerShell 5.1 reports an empty ExitCode.
+    $null = $process.Handle
+    return [PSCustomObject]@{ Process = $process; Output = $output }
+}
+
+# Logs the messages of an ended program and returns its exit code.
+function Complete-Tool {
+    param($Tool, [string]$Cluster)
+    $Tool.Process.WaitForExit()
+    $ansi = [System.Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
+    foreach ($line in [System.IO.File]::ReadAllLines("$($Tool.Output).err", $ansi)) {
+        if ($line.Trim()) { Write-Log $line 0 $Cluster }
     }
-    catch {
-        try {
-            Copy-Item -LiteralPath $From -Destination $To -Force -ErrorAction Stop
-            Remove-Item -LiteralPath $From -Force -ErrorAction Stop
+    return $Tool.Process.ExitCode
+}
+
+# Works through $Queue with at most $Max processes at a time. $Start gets an item and returns the result of
+# Start-Tool, $Finish gets item and tool right after the process has ended and throws if the item has
+# failed. After the first failure no new process is started, the running ones may finish.
+function Invoke-Pool {
+    param([object[]]$Queue, [int]$Max, [scriptblock]$Start, [scriptblock]$Finish)
+    $next = 0
+    $running = @()
+    $failure = $null
+    while (($next -lt $Queue.Count -and -not $failure) -or $running.Count -gt 0) {
+        while ($next -lt $Queue.Count -and -not $failure -and $running.Count -lt $Max) {
+            $item = $Queue[$next++]
+            try { $running += [PSCustomObject]@{ Item = $item; Tool = (& $Start $item) } }
+            catch { $failure = $_ }
         }
-        catch {
-            Stop-WithError "Failed to move $From to ${To}: $($_.Exception.Message)"
+        foreach ($job in @($running | Where-Object { $_.Tool.Process.HasExited })) {
+            $running = @($running | Where-Object { $_ -ne $job })
+            try { & $Finish $job.Item $job.Tool }
+            catch { if (-not $failure) { $failure = $_ } }
         }
+        if ($running.Count -gt 0) { Start-Sleep -Milliseconds 100 }
     }
+    if ($failure) { throw $failure }
 }
 
 # ---------- cluster / instance discovery ----------
 
-function Get-BinDir {
-    param([string]$DataDir)
-    $parent = Split-Path -Parent $DataDir
-    $candidate = Join-Path $parent 'bin'
-    if (Test-Path -LiteralPath (Join-Path $candidate 'pg_dump.exe')) { return $candidate }
-    $versionFile = Join-Path $DataDir 'PG_VERSION'
-    if (Test-Path -LiteralPath $versionFile) {
-        $ver = (Get-Content -LiteralPath $versionFile -Raw).Trim()
-        $candidate = "C:\Program Files\PostgreSQL\$ver\bin"
-        if (Test-Path -LiteralPath (Join-Path $candidate 'pg_dump.exe')) { return $candidate }
-    }
-    return $null
-}
-
-function Get-PgDataDirDetails {
-    param([string]$DataDir, [string]$Cluster, [bool]$RunningHint)
-    $versionFile = Join-Path $DataDir 'PG_VERSION'
-    if (-not (Test-Path -LiteralPath $versionFile)) { return $null }
-    $version = (Get-Content -LiteralPath $versionFile -Raw).Trim()
-
-    $pidFile = Join-Path $DataDir 'postmaster.pid'
-    $running = $RunningHint -and (Test-Path -LiteralPath $pidFile)
+function Get-PgInstanceDetails {
+    param([string]$DataDir, [string]$Cluster, [bool]$Running, [string]$BinDir)
     $port = $null
-    if ($running) {
-        $lines = Get-Content -LiteralPath $pidFile
-        if ($lines.Length -ge 4) { $port = $lines[3].Trim() }
-    }
-
+    if ($Running) { $port = @(Get-Content -LiteralPath (Join-Path $DataDir 'postmaster.pid'))[3].Trim() }
     return [PSCustomObject]@{
-        Version   = $version
-        Cluster   = $Cluster
-        Running   = [int]$running
-        Port      = $port
-        SocketDir = $null
-        BinDir    = Get-BinDir $DataDir
+        Version = (Get-Content -LiteralPath (Join-Path $DataDir 'PG_VERSION') -Raw).Trim()
+        Cluster = $Cluster
+        Running = $Running
+        Port    = $port
+        BinDir  = $BinDir
     }
 }
 
 function Get-PgInstancesFromServices {
-    $results = @()
-    $services = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
-        Where-Object { $_.PathName -match 'pg_ctl\.exe' }
-    foreach ($svc in $services) {
-        $dataDir = $null
-        if ($svc.PathName -match '-D\s+"([^"]+)"') { $dataDir = $Matches[1] }
-        elseif ($svc.PathName -match '-D\s+(\S+)') { $dataDir = $Matches[1] }
-        if (-not $dataDir) { continue }
-
-        $details = Get-PgDataDirDetails -DataDir $dataDir -Cluster $svc.Name -RunningHint ($svc.State -eq 'Running')
-        if ($details) { $results += $details }
+    foreach ($service in Get-CimInstance Win32_Service | Where-Object { $_.PathName -match 'pg_ctl\.exe' }) {
+        if ($service.PathName -notmatch '-D\s+(?:"([^"]+)"|(\S+))') { continue }
+        $dataDir = if ($Matches.ContainsKey(1)) { $Matches[1] } else { $Matches[2] }
+        $binDir = if ($service.PathName -match '^\s*"?([^"]+)\\pg_ctl\.exe') { $Matches[1] } else { '' }
+        $running = $service.State -eq 'Running'
+        try { Get-PgInstanceDetails -DataDir $dataDir -Cluster $service.Name -Running $running -BinDir $binDir }
+        catch {
+            # A running server that would silently be left out is worse than a failed run.
+            if ($running) { throw "Cannot read the data directory of service $($service.Name): $($_.Exception.Message)" }
+            Write-Log "Cluster: $($service.Name) not running!" $DEBUG_LOG
+        }
     }
-    return $results
 }
 
 function Get-PgInstancesFromScan {
-    $results = @()
-    foreach ($pattern in $script:PgDataGlobs) {
-        $matches_ = Resolve-Path -Path $pattern -ErrorAction SilentlyContinue
-        foreach ($m in $matches_) {
-            $details = Get-PgDataDirDetails -DataDir $m.Path -Cluster 'main' -RunningHint $true
-            if ($details) { $results += $details }
-        }
+    foreach ($dir in $script:PgDataGlobs | ForEach-Object { Resolve-Path -Path $_ -ErrorAction SilentlyContinue }) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir.Path 'PG_VERSION'))) { continue }
+        $running = Test-Path -LiteralPath (Join-Path $dir.Path 'postmaster.pid')
+        Get-PgInstanceDetails -DataDir $dir.Path -Cluster 'main' -Running $running -BinDir (Join-Path (Split-Path -Parent $dir.Path) 'bin')
     }
-    return $results
 }
 
-function Get-PgInstances {
-    $fromServices = @(Get-PgInstancesFromServices)
-    if ($fromServices.Count -gt 0) { return $fromServices }
-    return @(Get-PgInstancesFromScan)
+# Path of a PostgreSQL program: next to the server, in the default installation, or on the search path.
+function Get-PgProgram {
+    param($Instance, [string]$Name)
+    foreach ($binDir in $Instance.BinDir, "$env:ProgramFiles\PostgreSQL\$($Instance.Version)\bin") {
+        if ($binDir -and (Test-Path -LiteralPath "$binDir\$Name.exe")) { return "$binDir\$Name.exe" }
+    }
+    return $Name
 }
 
 # ---------- backup ----------
 
+# Removes generations beyond the newest -MaxKeep complete ones. globals.sql is written last, so it marks a
+# complete generation; what failed runs left behind must not push good backups out.
 function Remove-ClusterOldBackups {
-    param([string]$Version, [string]$Cluster)
-    $backups = Get-ChildItem -Path (Join-Path $Settings['backupdir'] "*") -Directory -ErrorAction SilentlyContinue |
-        ForEach-Object {
-            $target = Join-Path $_.FullName (Join-Path $Version $Cluster)
-            if (Test-Path -LiteralPath $target) { Get-Item -LiteralPath $target }
-        } |
-        Sort-Object { $_.Parent.Parent.Name } -Descending
-
-    $toDelete = $backups | Select-Object -Skip ([int]$Settings['maxkeep'])
-    foreach ($dir in $toDelete) {
-        if ($Settings['dry_run'] -eq '1') {
-            Write-Log "would remove old backup directory $($dir.FullName)" $DEBUG_TERSE $Cluster
+    param([string]$PgVersion, [string]$Cluster, [string]$Date)
+    $complete = 0
+    # In a dry run the generation of today is only planned.
+    if ((Test-DryRun) -and -not (Test-Path -LiteralPath (Join-Path $Settings['backupdir'] "$Date\$PgVersion\$Cluster\globals.sql"))) { $complete = 1 }
+    $dates = Get-ChildItem -LiteralPath $Settings['backupdir'] -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^[0-9]{8}$' } | Sort-Object Name -Descending
+    foreach ($dateDir in $dates) {
+        $dir = Join-Path $dateDir.FullName "$PgVersion\$Cluster"
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        if ($complete -lt [int]$Settings['maxkeep']) {
+            if (Test-Path -LiteralPath (Join-Path $dir 'globals.sql')) { $complete++ }
+        }
+        elseif (Test-DryRun) {
+            Write-Log "would remove old backup directory $dir" $DEBUG_TERSE $Cluster
         }
         else {
-            Write-Log "removing $($dir.FullName)" $DEBUG_TERSE $Cluster
-            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
-            $parent = $dir.Parent
-            if ($parent -and (Get-ChildItem -LiteralPath $parent.FullName -Force).Count -eq 0) {
-                Remove-Item -LiteralPath $parent.FullName -Force -ErrorAction SilentlyContinue
-            }
-            $grandparent = $parent.Parent
-            if ($grandparent -and (Get-ChildItem -LiteralPath $grandparent.FullName -Force).Count -eq 0) {
-                Remove-Item -LiteralPath $grandparent.FullName -Force -ErrorAction SilentlyContinue
-            }
+            Write-Log "removing $dir" $DEBUG_TERSE $Cluster
+            # The new backup is complete, so this does not fail the run.
+            try { Remove-Item -LiteralPath $dir -Recurse -Force }
+            catch { Write-Log "Cannot remove old backup directory ${dir}: $($_.Exception.Message)" 0 $Cluster }
+            # Version and date directory; Delete() refuses if they are not empty.
+            try { foreach ($parent in (Split-Path -Parent $dir), $dateDir.FullName) { [System.IO.Directory]::Delete($parent) } }
+            catch { $null = $_ }
         }
     }
 }
 
-function Remove-EmptyDateDirs {
-    if ($Settings['dry_run'] -eq '1') { return }
-    $dateDirs = Get-ChildItem -LiteralPath $Settings['backupdir'] -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^\d+$' }
-    foreach ($d in $dateDirs) {
-        if ((Get-ChildItem -LiteralPath $d.FullName -Force).Count -eq 0) {
-            Remove-Item -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue
-        }
+function Test-AnyPattern {
+    param([string]$Name, [string]$Patterns)
+    foreach ($pattern in $Patterns -split ',') {
+        if ($pattern.Trim() -and $Name -clike $pattern.Trim()) { return $true }
     }
+    return $false
 }
 
-function Filter-Databases {
-    param([string[]]$DatabasesRaw, [string]$Cluster)
-    $filtered = @()
-    $incList = @()
-    if ($Settings['include_databases']) {
-        $incList = @($Settings['include_databases'] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+function Test-Selected {
+    param([string]$Database, [string]$Cluster)
+    if ($Settings['include_databases'].Trim(', ') -and -not (Test-AnyPattern $Database $Settings['include_databases'])) {
+        Write-Log "Skipping database $Database (not matching include_databases)" $DEBUG_VERBOSE $Cluster
+        return $false
     }
-    $excList = @()
-    if ($Settings['exclude_databases']) {
-        $excList = @($Settings['exclude_databases'] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (Test-AnyPattern $Database $Settings['exclude_databases']) {
+        Write-Log "Skipping database $Database (matching exclude_databases)" $DEBUG_LOG $Cluster
+        return $false
     }
+    return $true
+}
 
-    foreach ($entry in $DatabasesRaw) {
-        $parts = $entry -split '\|'
-        $db = $parts[0].Trim()
-        $rawSize = if ($parts.Length -gt 1) { [int64]($parts[1].Trim()) } else { 0 }
-        if (-not $db) { continue }
+function Get-Databases {
+    param($Instance, [string[]]$Connect)
+    $cName = $Instance.Cluster
+    # The size comes first because a database name may contain any character. Control characters become a
+    # slash, which is refused below: one line per database, and no name can hide behind a line break.
+    $sql = "SELECT pg_database_size(datname) || '|' || regexp_replace(datname, '[[:cntrl:]]', '/', 'g') FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname"
+    $psql = Start-Tool (Get-PgProgram $Instance 'psql') (@('-X') + $Connect + @('-d', 'postgres', '-A', '-t', '-c', $sql))
+    if ((Complete-Tool $psql $cName) -ne 0) { throw "Error listing databases for cluster $cName" }
 
-        if ($incList.Count -gt 0) {
-            $matchedInc = $false
-            foreach ($pat in $incList) {
-                if ($db -like $pat) { $matchedInc = $true; break }
-            }
-            if (-not $matchedInc) {
-                Write-Log "Skipping database $db (not matching include_databases)" $DEBUG_VERBOSE $Cluster
-                continue
-            }
+    $databases = @(foreach ($line in [System.IO.File]::ReadAllLines("$($psql.Output).out")) {
+        $size, $name = $line -split '\|', 2
+        if ($name -and (Test-Selected $name $cName)) { [PSCustomObject]@{ Name = $name; RawSize = [int64]$size } }
+    })
+    foreach ($db in $databases) {
+        if ($db.Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+            throw "Database name `"$($db.Name)`" in cluster $cName cannot be used as a file name, add it to exclude_databases"
         }
-
-        if ($excList.Count -gt 0) {
-            $matchedExc = $false
-            foreach ($pat in $excList) {
-                if ($db -like $pat) { $matchedExc = $true; break }
-            }
-            if ($matchedExc) {
-                Write-Log "Skipping database $db (matching exclude_databases)" $DEBUG_LOG $Cluster
-                continue
-            }
-        }
-
-        $filtered += [PSCustomObject]@{ Name = $db; RawSize = $rawSize }
     }
-    return $filtered
+    # Windows file names ignore case: the second dump would replace the first one.
+    foreach ($group in $databases | Group-Object Name | Where-Object { $_.Count -gt 1 }) {
+        throw "Database names in cluster $cName differ only in case: $($group.Group.Name -join ', ')"
+    }
+    return $databases
 }
 
 function Backup-Cluster {
     param($Instance, [string]$Date)
-    $cName = $Instance.Cluster
-    $path = Join-Path $Settings['backupdir'] (Join-Path $Date (Join-Path $Instance.Version $cName))
-    $startTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $startEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $cName       = $Instance.Cluster
+    $path        = Join-Path $Settings['backupdir'] "$Date\$($Instance.Version)\$cName"
+    $clusterTemp = Join-Path $Settings['tempdir'] "$($Instance.Version)_$cName"
+    $connect     = '-h', 'localhost', '-p', $Instance.Port, '-U', 'postgres', '-w'
+    $start       = [DateTime]::UtcNow
 
     Write-Log "Starting backup Cluster: $cName" 0 $cName
-    New-BackupDir $path
-    $clusterTemp = Join-Path $Settings['tempdir'] "$($Instance.Version)_$cName"
-    New-BackupDir $clusterTemp
+    $databases = @(Get-Databases $Instance $connect)
+    if ($databases.Count -eq 0) { Write-Log 'No databases for backup!' 0 $cName }
 
-    $manifestDatabases = @{}
-
-    try {
-        $psqlExe       = Join-Path $Instance.BinDir 'psql.exe'
-        $pgDumpExe     = Join-Path $Instance.BinDir 'pg_dump.exe'
-        $pgDumpallExe  = Join-Path $Instance.BinDir 'pg_dumpall.exe'
-        if (-not (Test-Path -LiteralPath $psqlExe)) { $psqlExe = 'psql' }
-        if (-not (Test-Path -LiteralPath $pgDumpExe)) { $pgDumpExe = 'pg_dump' }
-        if (-not (Test-Path -LiteralPath $pgDumpallExe)) { $pgDumpallExe = 'pg_dumpall' }
-
-        $sql = "SELECT datname || '|' || pg_database_size(datname) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'"
-        $databases = & $psqlExe -h localhost -p $Instance.Port -U postgres -w --tuples-only -P format=unaligned -c $sql 2>&1
-        if ($LASTEXITCODE -ne 0) { Stop-WithError "Error listing databases for cluster ${cName}: $databases" }
-
-        $rawList = @($databases -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
-        $filteredList = @(Filter-Databases -DatabasesRaw $rawList -Cluster $cName)
-
-        if ($filteredList.Count -eq 0) {
-            Write-Log 'No databases for backup!' 0 $cName
+    if (Test-DryRun) {
+        foreach ($db in $databases) {
+            Write-Log "would backup Database: $($db.Name) (raw size: $(Format-Bytes $db.RawSize)) to $(Join-Path $path "$($db.Name).cus")" 0 $cName
         }
-        else {
-            $manifestDatabases = Backup-Databases -Databases $filteredList -Path $path -PgDumpExe $pgDumpExe -Instance $Instance -ClusterTemp $clusterTemp
-        }
+        Write-Log "would dump globals to $(Join-Path $path 'globals.sql')" $DEBUG_LOG $cName
+        Write-Log "would write $(Join-Path $path 'manifest.json')" $DEBUG_LOG $cName
+    }
+    else {
+        New-BackupDir $path
+        # What an aborted run left behind is removed first.
+        if (Test-Path -LiteralPath $clusterTemp) { Remove-Item -LiteralPath $clusterTemp -Recurse -Force }
+        New-BackupDir $clusterTemp
+        try {
+            $manifestDatabases = Backup-Databases $databases $Instance $connect $path $clusterTemp
 
-        Write-Log 'Starting backup globals' $DEBUG_LOG $cName
-        $globalsFile = Join-Path $clusterTemp 'globals.sql'
-        $globalsSize = 0
-
-        if ($Settings['dry_run'] -eq '1') {
-            Write-Log "would dump globals to $(Join-Path $path 'globals.sql')" $DEBUG_LOG $cName
+            Write-Log 'Starting backup globals' $DEBUG_LOG $cName
+            $globals = Join-Path $clusterTemp 'globals.sql'
+            $dumpall = Start-Tool (Get-PgProgram $Instance 'pg_dumpall') ($connect + @('-g', '-f', $globals))
+            if ((Complete-Tool $dumpall $cName) -ne 0) { throw "Error dumping globals for cluster $cName" }
+            Move-Dump $globals (Join-Path $path 'globals.sql')
         }
-        else {
-            $out = & $pgDumpallExe -h localhost -p $Instance.Port -U postgres -w -g -f $globalsFile 2>&1
-            if ($LASTEXITCODE -ne 0) { Stop-WithError "Error dumping globals for cluster ${cName}: $out" }
-            Move-BackupFile $globalsFile (Join-Path $path 'globals.sql')
-            $finalGlobals = Join-Path $path 'globals.sql'
-            if (Test-Path -LiteralPath $finalGlobals) {
-                $globalsSize = (Get-Item -LiteralPath $finalGlobals).Length
-            }
-        }
+        finally { Remove-Item -LiteralPath $clusterTemp -Recurse -Force -ErrorAction SilentlyContinue }
 
-        $endEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $manifestObj = [ordered]@{
+        $end = [DateTime]::UtcNow
+        $manifest = [ordered]@{
             version          = $Version
             cluster          = $cName
-            pg_version       = [string]$Instance.Version
+            pg_version       = $Instance.Version
             date             = $Date
             hostname         = $Settings['hostname']
-            start_time       = $startTime
-            end_time         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            duration_seconds = ($endEpoch - $startEpoch)
+            start_time       = $start.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            end_time         = $end.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            duration_seconds = [int]($end - $start).TotalSeconds
             status           = 'ok'
             databases        = $manifestDatabases
-            globals          = [ordered]@{
-                file       = 'globals.sql'
-                size_bytes = $globalsSize
-            }
+            globals          = [ordered]@{ file = 'globals.sql'; size_bytes = (Get-Item -LiteralPath (Join-Path $path 'globals.sql')).Length }
         }
-
-        if ($Settings['dry_run'] -eq '1') {
-            Write-Log "would write $(Join-Path $path 'manifest.json')" $DEBUG_LOG $cName
-        }
-        else {
-            $manifestJson = $manifestObj | ConvertTo-Json -Depth 5
-            Set-Content -LiteralPath (Join-Path $path 'manifest.json') -Value $manifestJson
-        }
-
-        Remove-ClusterOldBackups -Version $Instance.Version -Cluster $cName
+        # WriteAllText writes UTF-8 without BOM in every PowerShell version.
+        [System.IO.File]::WriteAllText((Join-Path $path 'manifest.json'), ($manifest | ConvertTo-Json -Depth 5))
     }
-    finally {
-        if ($Settings['dry_run'] -ne '1' -and (Test-Path -LiteralPath $clusterTemp)) {
-            Remove-Item -LiteralPath $clusterTemp -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+
+    Remove-ClusterOldBackups $Instance.Version $cName $Date
 }
 
+# Dumps the databases of one cluster, up to -Jobs at the same time. Returns their manifest entries.
 function Backup-Databases {
-    param([object[]]$Databases, [string]$Path, [string]$PgDumpExe, $Instance, [string]$ClusterTemp)
-    $cName = $Instance.Cluster
-    $manifestMap = [ordered]@{}
+    param([object[]]$Databases, $Instance, [string[]]$Connect, [string]$Path, [string]$ClusterTemp)
+    $cName    = $Instance.Cluster
+    $pgDump   = Get-PgProgram $Instance 'pg_dump'
+    $manifest = [ordered]@{}
+    $compress = @()
+    if ($Settings['compression'] -match '^[0-9]+$') { $compress = '-Z', $Settings['compression'] }
+    elseif ($Settings['compression']) { $compress = , "--compress=$($Settings['compression'])" }
 
-    if ($Settings['dry_run'] -eq '1') {
-        foreach ($item in $Databases) {
-            $db = $item.Name
-            $raw = $item.RawSize
-            Write-Log "would backup Database: $db (raw size: $(Format-Bytes $raw)) to $(Join-Path $Path "$db.cus")" 0 $cName
-            $manifestMap[$db] = [ordered]@{
-                raw_size_bytes    = $raw
-                backup_file       = "$db.cus"
-                backup_size_bytes = 0
-                status            = 'dry-run'
-            }
-        }
-        return $manifestMap
-    }
-
-    $jobs = [int]$Settings['parallel_jobs']
-    if ($jobs -lt 1) { $jobs = 1 }
-
-    $queue = [System.Collections.Generic.Queue[object]]::new([object[]]$Databases)
-    $active = @{}
-    $failed = $null
-
-    $compressArgs = @()
-    if ($Settings['compression']) {
-        $cVal = $Settings['compression']
-        if ($cVal -match '^\d+$') {
-            $compressArgs = @('-Z', $cVal)
-        }
-        else {
-            $compressArgs = @("--compress=$cVal")
+    Invoke-Pool -Queue $Databases -Max $Settings['parallel_jobs'] -Start {
+        param($db)
+        Write-Log "Starting backup Database: $($db.Name) (raw size: $(Format-Bytes $db.RawSize))" 0 $cName
+        # pg_dump reads its arguments in the ANSI code page, where a name like "müller" does not match. A
+        # service file passes the name as UTF-8, and one like "-x" or "host=..." stays a name.
+        $db | Add-Member TempFile (Join-Path $ClusterTemp ([Guid]::NewGuid().ToString('N')))
+        [System.IO.File]::WriteAllText("$($db.TempFile).conf", "[db]`ndbname=$($db.Name)`n")
+        $env:PGSERVICEFILE = "$($db.TempFile).conf"
+        Start-Tool $pgDump (@('-c') + $Connect + $compress + @('-F', $Settings['format'], '-f', $db.TempFile, '-d', 'service=db'))
+    } -Finish {
+        param($db, $tool)
+        if ((Complete-Tool $tool $cName) -ne 0) { throw "Error dumping database $($db.Name)" }
+        $file = "$($db.Name).cus"
+        Move-Dump $db.TempFile (Join-Path $Path $file)
+        $manifest[$db.Name] = [ordered]@{
+            raw_size_bytes    = $db.RawSize
+            backup_file       = $file
+            backup_size_bytes = (Get-Item -LiteralPath (Join-Path $Path $file)).Length
+            status            = 'ok'
         }
     }
-
-    while (($queue.Count -gt 0 -and -not $failed) -or $active.Count -gt 0) {
-        while ($queue.Count -gt 0 -and -not $failed -and $active.Count -lt $jobs) {
-            $item = $queue.Dequeue()
-            $db = $item.Name
-            $raw = $item.RawSize
-            Write-Log "Starting backup Database: $db (raw size: $(Format-Bytes $raw))" 0 $cName
-            $tempFile = Join-Path $ClusterTemp "$db.cus"
-            $errFile = "$tempFile.err"
-            $psArgs = @('-h', 'localhost', '-p', "$($Instance.Port)", '-U', 'postgres', '-w') + $compressArgs + @('-c', '-F', $Settings['format'], '-f', $tempFile, $db)
-            $proc = Start-Process -FilePath $PgDumpExe -ArgumentList $psArgs -PassThru -WindowStyle Hidden -RedirectStandardError $errFile
-            $active[$proc.Id] = [PSCustomObject]@{ Process = $proc; Db = $db; RawSize = $raw; TempFile = $tempFile; ErrFile = $errFile }
-        }
-
-        if ($active.Count -gt 0) {
-            Start-Sleep -Milliseconds 150
-            foreach ($procId in @($active.Keys)) {
-                $info = $active[$procId]
-                if ($info.Process.HasExited) {
-                    $active.Remove($procId)
-                    if ($info.Process.ExitCode -ne 0) {
-                        $errText = if (Test-Path -LiteralPath $info.ErrFile) { Get-Content -LiteralPath $info.ErrFile -Raw } else { '' }
-                        $failed = "Error dumping database $($info.Db): $errText"
-                    }
-                    else {
-                        $finalPath = Join-Path $Path "$($info.Db).cus"
-                        Move-BackupFile $info.TempFile $finalPath
-                        $bakSize = 0
-                        if (Test-Path -LiteralPath $finalPath) {
-                            $bakSize = (Get-Item -LiteralPath $finalPath).Length
-                        }
-                        $manifestMap[$info.Db] = [ordered]@{
-                            raw_size_bytes    = $info.RawSize
-                            backup_file       = "$($info.Db).cus"
-                            backup_size_bytes = $bakSize
-                            status            = 'ok'
-                        }
-                    }
-                    Remove-Item -LiteralPath $info.ErrFile -ErrorAction SilentlyContinue
-                }
-            }
-        }
-    }
-
-    if ($failed) { Stop-WithError $failed }
-    return $manifestMap
+    return $manifest
 }
 
 function Invoke-BackupAll {
     New-BackupDir $Settings['tempdir']
     Enter-Lock
     Send-PingWebhook -Endpoint 'start'
-
-    if ($Settings['dry_run'] -eq '1') {
-        Write-Log 'Running in DRY-RUN mode — no actual dumps or deletions will be performed.'
-    }
-
+    if (Test-DryRun) { Write-Log 'Running in DRY-RUN mode — no actual dumps or deletions will be performed.' }
     Test-DiskSpace
 
+    $instances = @(Get-PgInstancesFromServices)
+    if ($instances.Count -eq 0) { $instances = @(Get-PgInstancesFromScan) }
+    foreach ($instance in $instances | Where-Object { -not $_.Running }) { Write-Log "Cluster: $($instance.Cluster) not running!" $DEBUG_LOG }
+    # Two globs may find the same data directory. Two different clusters would be written to the same place.
+    $instances = @($instances | Where-Object { $_.Running } | Sort-Object Version, Cluster, Port -Unique)
+    foreach ($group in $instances | Group-Object Version, Cluster | Where-Object { $_.Count -gt 1 }) {
+        throw "Two running clusters are named $($group.Name) (ports $($group.Group.Port -join ', ')), exclude one with pgdata_globs"
+    }
+    if ($instances.Count -eq 0) { throw 'No running cluster found' }
+
     $date = Get-Date -Format 'yyyyMMdd'
-    New-BackupDir (Join-Path $Settings['backupdir'] $date)
-    if (Test-Path -LiteralPath $Settings['tempdir']) {
-        if (Test-Path -LiteralPath $Settings['tempdir']) {
-        Set-Location $Settings['tempdir']
-    }
-    }
-
-    $clustersToRun = @()
-    foreach ($inst in (Get-PgInstances)) {
-        if ([int]$inst.Running -eq 1) {
-            $clustersToRun += $inst
-        }
-        else {
-            Write-Log "Cluster: $($inst.Cluster) not running!" $DEBUG_LOG
-        }
-    }
-
-    $cJobs = [int]$Settings['parallel_clusters']
-    if ($cJobs -lt 1) { $cJobs = 1 }
-
-    if ($cJobs -le 1 -or $clustersToRun.Count -le 1 -or $Settings['dry_run'] -eq '1') {
-        foreach ($inst in $clustersToRun) {
-            Backup-Cluster -Instance $inst -Date $date
-        }
+    if ($Settings['parallel_clusters'] -eq '1' -or $instances.Count -le 1 -or (Test-DryRun)) {
+        foreach ($instance in $instances) { Backup-Cluster $instance $date }
     }
     else {
-        $cQueue = [System.Collections.Generic.Queue[object]]::new([object[]]$clustersToRun)
-        $cActive = @{}
-        $cFailed = $null
-        $psScript = $PSCommandPath
-        if (-not $psScript) { $psScript = $MyInvocation.MyCommand.Path }
-
-        while (($cQueue.Count -gt 0 -and -not $cFailed) -or $cActive.Count -gt 0) {
-            while ($cQueue.Count -gt 0 -and -not $cFailed -and $cActive.Count -lt $cJobs) {
-                $inst = $cQueue.Dequeue()
-                $instJson = $inst | ConvertTo-Json -Compress
-                $errFile = Join-Path $Settings['tempdir'] "cluster_$($inst.Cluster)_$($inst.Version).err"
-                $argsList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $psScript, '-InternalBackupCluster', $instJson, '-InternalDate', $date)
-                if ($IniFile) { $argsList += @('-IniFile', $IniFile) }
-                $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argsList -PassThru -WindowStyle Hidden -RedirectStandardError $errFile
-                $cActive[$proc.Id] = [PSCustomObject]@{ Process = $proc; Instance = $inst; ErrFile = $errFile }
-            }
-
-            if ($cActive.Count -gt 0) {
-                Start-Sleep -Milliseconds 200
-                foreach ($procId in @($cActive.Keys)) {
-                    $info = $cActive[$procId]
-                    if ($info.Process.HasExited) {
-                        $cActive.Remove($procId)
-                        if ($info.Process.ExitCode -ne 0) {
-                            $errText = if (Test-Path -LiteralPath $info.ErrFile) { Get-Content -LiteralPath $info.ErrFile -Raw } else { '' }
-                            $cFailed = "Error backing up cluster $($info.Instance.Cluster): $errText"
-                        }
-                        Remove-Item -LiteralPath $info.ErrFile -ErrorAction SilentlyContinue
-                    }
-                }
-            }
+        $shell = (Get-Process -Id $PID).Path
+        Invoke-Pool -Queue $instances -Max $Settings['parallel_clusters'] -Start {
+            param($instance)
+            $job = Join-Path $script:RunDir "$($instance.Version)_$($instance.Cluster)"
+            [System.IO.File]::WriteAllText("$job.json", (@{ Settings = $Settings; Instance = $instance; Date = $date } | ConvertTo-Json -Depth 5))
+            Start-Tool $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-InternalJob', $job)
+        } -Finish {
+            param($instance, $tool)
+            $log = Join-Path $script:RunDir "$($instance.Version)_$($instance.Cluster).log"
+            if (Test-Path -LiteralPath $log) { foreach ($line in [System.IO.File]::ReadAllLines($log)) { Add-LogLine $line } }
+            if ((Complete-Tool $tool $instance.Cluster) -ne 0) { throw "Error backing up cluster $($instance.Version)_$($instance.Cluster)" }
         }
-
-        if ($cFailed) { Stop-WithError $cFailed }
     }
 
-    Remove-EmptyDateDirs
-    Exit-Lock
     Send-PingWebhook
-    Send-BackupMail
+    Send-BackupMail '🟢 OK'
 }
 
-# ---------- config / usage ----------
+# Background process that backs up one cluster (-C); $Job is the path of its job file without extension.
+function Invoke-Worker {
+    param([string]$Job)
+    $script:WorkerLog = "$Job.log"
+    $data = [System.IO.File]::ReadAllText("$Job.json") | ConvertFrom-Json
+    foreach ($property in $data.Settings.PSObject.Properties) { $Settings[$property.Name] = $property.Value }
+    Backup-Cluster $data.Instance $data.Date
+}
+
+# ---------- usage ----------
 
 function Show-Usage {
     @"
@@ -692,66 +596,60 @@ Windows notes:
 - -D and -d can't both exist as PowerShell aliases (case-insensitive), so debug level is
   -DebugLevel / -dl here instead of PHP/Bash's -d. See SPEC.md.
 "@
-    exit 0
-}
-
-if (-not $Bound.ContainsKey('IniFile')) {
-    $IniFile = Join-Path $PSScriptRoot 'pg_clusterbackup.ini'
-}
-Import-Ini -Path $IniFile
-
-$Settings['hostname']          = if ($Bound.ContainsKey('Hostname'))          { $Hostname }          elseif ($Settings['hostname'])          { $Settings['hostname'] }          else { $env:COMPUTERNAME }
-$Settings['backupdir']         = if ($Bound.ContainsKey('BackupDir'))         { $BackupDir }         elseif ($Settings['backupdir'])         { $Settings['backupdir'] }         else { 'C:\Backup\PostgreSQL' }
-$Settings['tempdir']           = if ($Bound.ContainsKey('TempDir'))           { $TempDir }           elseif ($Settings['tempdir'])           { $Settings['tempdir'] }           else { $env:TEMP }
-$Settings['email']             = if ($Bound.ContainsKey('Email'))             { $Email }             elseif ($Settings['email'])             { $Settings['email'] }             else { 'monitor@ibou.net' }
-$Settings['maxkeep']           = if ($Bound.ContainsKey('MaxKeep'))           { $MaxKeep }           elseif ($Settings['maxkeep'])           { $Settings['maxkeep'] }           else { '7' }
-$Settings['format']            = if ($Bound.ContainsKey('Format'))            { $Format }            elseif ($Settings['format'])            { $Settings['format'] }            else { 'c' }
-$Settings['logdir']            = if ($Bound.ContainsKey('LogDir'))            { $LogDir }            elseif ($Settings['logdir'])            { $Settings['logdir'] }            else { $Settings['backupdir'] }
-$Settings['debug_level']       = if ($Bound.ContainsKey('DebugLevel'))        { $DebugLevel }        elseif ($null -ne $Settings['debug_level']) { $Settings['debug_level'] } else { '1' }
-$Settings['parallel_jobs']     = if ($Bound.ContainsKey('Jobs'))              { $Jobs }              elseif ($Settings['parallel_jobs'])     { $Settings['parallel_jobs'] }     else { '1' }
-$Settings['parallel_clusters'] = if ($Bound.ContainsKey('ParallelClusters'))  { $ParallelClusters }  elseif ($Settings['parallel_clusters']) { $Settings['parallel_clusters'] } else { '1' }
-$Settings['compression']       = if ($Bound.ContainsKey('Compression'))       { $Compression }       elseif ($Settings['compression'])       { $Settings['compression'] }       else { '' }
-$Settings['exclude_databases'] = if ($Bound.ContainsKey('ExcludeDatabases'))  { $ExcludeDatabases }  elseif ($Settings['exclude_databases']) { $Settings['exclude_databases'] } else { '' }
-$Settings['include_databases'] = if ($Bound.ContainsKey('IncludeDatabases'))  { $IncludeDatabases }  elseif ($Settings['include_databases']) { $Settings['include_databases'] } else { '' }
-$Settings['ping_url']          = if ($Bound.ContainsKey('PingUrl'))           { $PingUrl }           elseif ($Settings['ping_url'])          { $Settings['ping_url'] }          else { '' }
-$Settings['min_free_space_gb'] = if ($Settings.Contains('min_free_space_gb')) { $Settings['min_free_space_gb'] } else { '0' }
-$Settings['dry_run']           = if ($DryRun.IsPresent) { '1' } elseif ($Settings.Contains('dry_run')) { $Settings['dry_run'] } else { '0' }
-$Settings['smtp_server']       = if ($Settings.Contains('smtp_server'))       { $Settings['smtp_server'] } else { '' }
-
-if ($script:PgDataGlobs.Count -eq 0) {
-    $script:PgDataGlobs = @('C:\Program Files\PostgreSQL\*\data')
 }
 
 # ---------- entry point ----------
 
-if ($Help) { Show-Usage }
-
-if ($IniShow) {
-    Write-Output (Format-Ini)
-    exit 0
+# Defaults, then the ini file, then the command line.
+$iniGiven = $PSBoundParameters.ContainsKey('IniFile')
+if (-not $iniGiven) { $IniFile = Join-Path $PSScriptRoot 'pg_clusterbackup.ini' }
+if (Test-Path -LiteralPath $IniFile) { Import-Ini $IniFile }
+elseif ($iniGiven -and -not $IniWrite) { throw "ini file not found: $IniFile" }
+foreach ($name in $ParameterSettings.Keys) {
+    if ($PSBoundParameters.ContainsKey($name)) { $Settings[$ParameterSettings[$name]] = $PSBoundParameters[$name] }
 }
+if ($DryRun) { $Settings['dry_run'] = '1' }
+if (-not $Settings['logdir']) { $Settings['logdir'] = $Settings['backupdir'] }
+if ($script:PgDataGlobs.Count -eq 0) { $script:PgDataGlobs = @('C:\Program Files\PostgreSQL\*\data') }
 
+if ($Help) { Show-Usage; exit 0 }
+if ($IniShow) { Format-Ini; exit 0 }
+$invalid = Get-InvalidSetting
 if ($IniWrite) {
-    Set-Content -LiteralPath $IniFile -Value (Format-Ini) -NoNewline
-    Write-Output "ini file written to $IniFile"
+    if ($invalid) { throw $invalid }
+    # With BOM, so that both PowerShell versions read umlauts the same way.
+    $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IniFile)
+    [System.IO.File]::WriteAllLines($target, [string[]](Format-Ini), (New-Object System.Text.UTF8Encoding $true))
+    "ini file written to $IniFile"
     exit 0
 }
 
-New-BackupDir $Settings['logdir']
-$script:LogFile = Join-Path $Settings['logdir'] 'pg_backupcluster.log'
-
-if ($InternalBackupCluster -and $InternalDate) {
-    $inst = $InternalBackupCluster | ConvertFrom-Json
-    if (Test-Path -LiteralPath $Settings['tempdir']) {
-        Set-Location $Settings['tempdir']
-    }
-    Backup-Cluster -Instance $inst -Date $InternalDate
-    exit 0
-}
-
+$exitCode = 0
 try {
-    Invoke-BackupAll
+    if ($invalid -and -not $InternalJob) {
+        $Settings['debug_level'] = '1'
+        throw "Invalid setting: $invalid"
+    }
+    $script:RunDir = (New-Item -ItemType Directory (Join-Path ([System.IO.Path]::GetTempPath()) "pg_clusterbackup-$([Guid]::NewGuid().ToString('N'))")).FullName
+    $env:PGCLIENTENCODING = 'UTF8'
+    if ($InternalJob) { Invoke-Worker $InternalJob }
+    else {
+        New-BackupDir $Settings['logdir']
+        $script:LogFile = Join-Path $Settings['logdir'] 'pg_backupcluster.log'
+        Invoke-BackupAll
+    }
 }
 catch {
-    Stop-WithError $_.Exception.Message
+    $exitCode = 1
+    Write-Log "FATAL: $($_.Exception.Message)"
+    # The main process reports for its workers: one mail, one ping.
+    if (-not $InternalJob) {
+        Send-PingWebhook -Endpoint 'fail' -Message $_.Exception.Message
+        Send-BackupMail '🟥 failed'
+    }
 }
+finally {
+    if ($script:LockStream) { $script:LockStream.Dispose() }
+    if ($script:RunDir) { Remove-Item -LiteralPath $script:RunDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+exit $exitCode

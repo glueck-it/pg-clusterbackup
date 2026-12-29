@@ -2,7 +2,7 @@
   "name": "pg-clusterbackup",
   "abstract": "Back up every database of every running PostgreSQL cluster in one job",
   "description": "pg-clusterbackup finds the running PostgreSQL clusters on a Debian/Ubuntu, RHEL-family or Windows host, dumps each database individually and the globals separately, rotates old generations and mails the result. Available as PHP, Bash and PowerShell scripts. A command-line tool, not a server extension: there is nothing to CREATE EXTENSION.",
-  "version": "1.8.1",
+  "version": "1.9.0",
   "maintainer": [
     "Frank Glück <glueck@dozent.net>"
   ],
@@ -12,7 +12,7 @@
       "abstract": "Back up every database of every running PostgreSQL cluster in one job",
       "file": "bash/pg_clusterbackup.sh",
       "docfile": "README.md",
-      "version": "1.8.1"
+      "version": "1.9.0"
     }
   },
   "resources": {
